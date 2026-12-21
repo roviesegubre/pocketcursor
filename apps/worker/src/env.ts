@@ -22,4 +22,7 @@ export interface Env {
   COOKIE_ENCRYPTION_KEY: string;
   GITHUB_WEBHOOK_SECRET?: string;
   NTFY_TOPIC?: string;
+  GCP_PROJECT_ID?: string;
+  GCP_CLIENT_EMAIL?: string;
+  GCP_PRIVATE_KEY?: string;
 }
