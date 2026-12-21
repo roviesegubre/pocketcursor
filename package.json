@@ -8,20 +8,29 @@
     "lint": "oxlint --type-aware --type-check",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
-    "verify": "pnpm exec oxlint --type-aware --type-check && pnpm exec vitest run"
+    "verify": "pnpm exec oxlint --type-aware --type-check && pnpm exec vitest run && pnpm build",
+    "build": "vite build --config apps/pwa/vite.config.ts"
   },
   "dependencies": {
     "@cloudflare/workers-oauth-provider": "latest",
+    "@codemirror/lang-javascript": "^6.2.5",
+    "@codemirror/merge": "^6.13.0",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.3",
     "@modelcontextprotocol/sdk": "latest",
     "@modelcontextprotocol/server": "^2.6.0",
     "agents": "latest",
+    "codemirror": "^6.0.2",
+    "preact": "^11.3.0",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "latest",
+    "@preact/preset-vite": "^2.10.6",
     "oxlint": "latest",
     "oxlint-tsgolint": "latest",
     "typescript": "^5.8.0",
+    "vite": "^8.4.4",
     "vitest": "latest",
     "wrangler": "latest"
   }

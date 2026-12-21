@@ -1,11 +1,11 @@
 # PocketCursor Handoff
 
-## Current Milestone: Slice 1 — Backend Worker (`feat/slice-1-worker`)
-- Implemented `apps/worker/src/` (`env.ts`, `github-app.ts`, `guardrail.ts`, `auth.ts`, `mcp.ts`, `index.ts`).
-- Added Vitest unit test suites in `apps/worker/test/` (`guardrail.test.ts`, `mcp.test.ts`, `github-app.test.ts`).
-- Added `wrangler.jsonc` (with isolated `previews` block), `mise.toml`, `.env.example`, and consolidated `.github/workflows/ci.yml`.
+## Completed Code Slices (Waiting on Cloudflare Provisioning)
+- **Slice 1 (`main`, PR #1):** Worker backend (`OAuthProvider`, GitHub App PKCS#8 RS256 minter, RepoPatch guardrail, stateless `/mcp`).
+- **Slice 2 (`feat/slice-2-pwa`, PR #2):** Mobile-first PWA (`apps/pwa/` — CodeMirror 6 unified diff, 3-way conflict resolver, PR preview frame, Agent Deck prompt builder, manifest & service worker).
+- **Slice 3 (`feat/slice-3-hub`, PR #3):** D1 schema (`migrations/0001_init.sql`), GitHub HMAC-SHA256 webhook verifier, Hibernating SQLite Durable Object (`CockpitLiveHub`), and optional `ntfy.sh` push alerts.
 
-## Next Milestones
-1. Plug in `OAUTH_KV` IDs and Cloudflare Worker secrets (`GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY` in PKCS#8 format, `COOKIE_ENCRYPTION_KEY`), deploy Slice 1, and verify `/.well-known/oauth-protected-resource` returns HTTP 200.
-2. **Slice 2:** Add `apps/pwa/` (CodeMirror 6 unified diff editor, 3-way conflict cards, PR preview iframe, Agent Deck).
-3. **Slice 3:** Add D1 operational log schema, Hibernating SQLite Durable Object (`LIVE_HUB`), GitHub HMAC webhook handler, and `@pushforge/builder` Web Push notifications.
+## Remaining Cloudflare Setup (No Code Changes Needed Beyond IDs)
+1. Create two KV namespaces (`OAUTH_KV` prod & preview) and two D1 databases (`pocketcursor` & `pocketcursor-preview`), then fill the 4 IDs in `wrangler.jsonc`.
+2. Apply `migrations/0001_init.sql` to D1 (`wrangler d1 execute pocketcursor --file=migrations/0001_init.sql`).
+3. Set Worker secrets (`GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY` in PKCS#8 format, `COOKIE_ENCRYPTION_KEY`, `GITHUB_WEBHOOK_SECRET`, optional `NTFY_TOPIC`).

@@ -3,8 +3,10 @@
     "target": "ES2022",
     "module": "ESNext",
     "moduleResolution": "Bundler",
-    "lib": ["ES2022", "WebWorker"],
+    "lib": ["ES2022", "DOM", "DOM.Iterable", "WebWorker"],
     "types": ["@cloudflare/workers-types"],
+    "jsx": "react-jsx",
+    "jsxImportSource": "preact",
     "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": false,
@@ -13,5 +15,13 @@
     "resolveJsonModule": true,
     "isolatedModules": true
   },
-  "include": ["apps/worker/src/**/*.ts", "apps/worker/test/**/*.ts", "vitest.config.ts"]
+  "include": [
+    "apps/worker/src/**/*.ts",
+    "apps/worker/test/**/*.ts",
+    "apps/pwa/src/**/*.ts",
+    "apps/pwa/src/**/*.tsx",
+    "apps/pwa/test/**/*.ts",
+    "apps/pwa/vite.config.ts",
+    "vitest.config.ts"
+  ]
 }
