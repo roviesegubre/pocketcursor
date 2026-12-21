@@ -1,0 +1,28 @@
+{
+  "name": "pocketcursor",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "packageManager": "pnpm@12.30.1",
+  "scripts": {
+    "lint": "oxlint --type-aware --type-check",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "verify": "pnpm exec oxlint --type-aware --type-check && pnpm exec vitest run"
+  },
+  "dependencies": {
+    "@cloudflare/workers-oauth-provider": "latest",
+    "@modelcontextprotocol/sdk": "latest",
+    "@modelcontextprotocol/server": "^2.6.0",
+    "agents": "latest",
+    "zod": "^4.0.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "latest",
+    "oxlint": "latest",
+    "oxlint-tsgolint": "latest",
+    "typescript": "^5.8.0",
+    "vitest": "latest",
+    "wrangler": "latest"
+  }
+}

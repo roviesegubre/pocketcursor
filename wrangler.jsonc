@@ -1,0 +1,30 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pocketcursor-cockpit",
+  "main": "apps/worker/src/index.ts",
+  "compatibility_date": "2026-10-01",
+  "compatibility_flags": ["nodejs_compat", "global_fetch_strictly_public"],
+  "kv_namespaces": [
+    {
+      "binding": "OAUTH_KV",
+      "id": "<YOUR_OAUTH_KV_ID>"
+    }
+  ],
+  "vars": {
+    "ALLOWED_GITHUB_LOGINS": "roviesegubre",
+    "BRANCH_PREFIX": "agent/"
+  },
+  "previews": {
+    "vars": {
+      "ENVIRONMENT": "preview",
+      "ALLOWED_GITHUB_LOGINS": "roviesegubre",
+      "BRANCH_PREFIX": "agent/"
+    },
+    "kv_namespaces": [
+      {
+        "binding": "OAUTH_KV",
+        "id": "<YOUR_PREVIEW_OAUTH_KV_ID>"
+      }
+    ]
+  }
+}

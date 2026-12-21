@@ -1,0 +1,12 @@
+[tools]
+node = "24"
+python = "3.12"
+uv = "latest"
+pnpm = "12"
+
+[tasks.preflight]
+description = "Zero-CI-minute local verification before pushing"
+run = [
+  "pnpm exec oxlint --type-aware --type-check",
+  "pnpm exec vitest run"
+]
