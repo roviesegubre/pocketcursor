@@ -25,4 +25,4 @@ jobs:
           node-version: 24
           cache: "pnpm"
       - run: pnpm install --frozen-lockfile
-      - run: pnpm exec oxlint --type-aware --type-check && pnpm exec vitest run
+      - run: pnpm exec oxlint --type-aware --type-check && pnpm exec vitest run && pnpm build
