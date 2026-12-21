@@ -14,6 +14,27 @@
       "id": "<YOUR_OAUTH_KV_ID>"
     }
   ],
+  "d1_databases": [
+    {
+      "binding": "COCKPIT_DB",
+      "database_name": "pocketcursor",
+      "database_id": "<YOUR_D1_ID>"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "LIVE_HUB",
+        "class_name": "CockpitLiveHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["CockpitLiveHub"]
+    }
+  ],
   "vars": {
     "ALLOWED_GITHUB_LOGINS": "roviesegubre",
     "BRANCH_PREFIX": "agent/"
@@ -28,6 +49,13 @@
       {
         "binding": "OAUTH_KV",
         "id": "<YOUR_PREVIEW_OAUTH_KV_ID>"
+      }
+    ],
+    "d1_databases": [
+      {
+        "binding": "COCKPIT_DB",
+        "database_name": "pocketcursor-preview",
+        "database_id": "<YOUR_PREVIEW_D1_ID>"
       }
     ]
   }

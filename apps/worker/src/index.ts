@@ -4,7 +4,15 @@ import type { AuthProps, Env } from "./env";
 import { mintGuardedWriteToken, mintReadOnlyRepoToken } from "./github-app";
 import { RestGitHubClient } from "./github-client";
 import { DEFAULT_BRANCH_PREFIX, executeGuardedPatch, type PatchProposal } from "./guardrail";
+import { CockpitLiveHub } from "./hub";
+import {
+  buildNtfyRequest,
+  normalizeGitHubWebhook,
+  verifyGitHubWebhookSignature,
+} from "./hub-logic";
 import { createStatelessMcpApiHandler } from "./mcp";
+
+export { CockpitLiveHub };
 
 const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
@@ -32,16 +40,117 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
       return Response.json(result);
     }
 
+    if (request.method === "GET" && url.pathname === "/api/events") {
+      if (!env.COCKPIT_DB) {
+        return Response.json({ events: [], note: "COCKPIT_DB not configured yet" });
+      }
+      const rows = await env.COCKPIT_DB.prepare(
+        "SELECT delivery_id, event_type, repo, action, summary, url, created_at FROM webhook_events ORDER BY id DESC LIMIT 30",
+      ).all();
+      return Response.json({ events: rows.results });
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/push-subscribe") {
+      if (!env.COCKPIT_DB) {
+        return Response.json({ error: "COCKPIT_DB not configured yet" }, { status: 503 });
+      }
+      const body = (await request.json()) as {
+        endpoint?: string;
+        keys?: { p256dh?: string; auth?: string };
+      };
+      if (!body.endpoint || !body.keys?.p256dh || !body.keys?.auth) {
+        return Response.json({ error: "Invalid push subscription payload" }, { status: 400 });
+      }
+      await env.COCKPIT_DB.prepare(
+        "INSERT OR REPLACE INTO push_subscriptions (endpoint, p256dh, auth) VALUES (?, ?, ?)",
+      )
+        .bind(body.endpoint, body.keys.p256dh, body.keys.auth)
+        .run();
+      return Response.json({ ok: true });
+    }
+
+    if (url.pathname === "/api/live" && request.headers.get("Upgrade") === "websocket") {
+      if (!env.LIVE_HUB) {
+        return new Response("LIVE_HUB not configured", { status: 503 });
+      }
+      const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName("global"));
+      return stub.fetch(request);
+    }
+
     return Response.json({ error: "Not Found" }, { status: 404 });
   },
 };
+
+async function handleGitHubWebhook(request: Request, env: Env): Promise<Response> {
+  const rawBody = await request.text();
+  const signature = request.headers.get("X-Hub-Signature-256");
+  const valid = await verifyGitHubWebhookSignature(rawBody, signature, env.GITHUB_WEBHOOK_SECRET);
+  if (!valid) {
+    return new Response("Invalid webhook signature", { status: 401 });
+  }
+
+  const deliveryId = request.headers.get("X-GitHub-Delivery") ?? crypto.randomUUID();
+  const eventType = request.headers.get("X-GitHub-Event") ?? "unknown";
+  const payload = JSON.parse(rawBody) as Record<string, unknown>;
+  const event = normalizeGitHubWebhook(deliveryId, eventType, payload);
+
+  if (env.COCKPIT_DB) {
+    await env.COCKPIT_DB.prepare(
+      "INSERT OR IGNORE INTO webhook_events (delivery_id, event_type, repo, action, summary, url) VALUES (?, ?, ?, ?, ?, ?)",
+    )
+      .bind(event.deliveryId, event.eventType, event.repo, event.action, event.summary, event.url)
+      .run();
+
+    if (event.prNumber && event.prTitle) {
+      await env.COCKPIT_DB.prepare(
+        "INSERT OR REPLACE INTO pr_states (repo, pr_number, title, state, head_ref, preview_url, updated_at) VALUES (?, ?, ?, ?, ?, COALESCE(?, (SELECT preview_url FROM pr_states WHERE repo = ? AND pr_number = ?)), datetime('now'))",
+      )
+        .bind(
+          event.repo,
+          event.prNumber,
+          event.prTitle,
+          event.prState ?? "open",
+          event.headRef ?? "",
+          event.previewUrl ?? null,
+          event.repo,
+          event.prNumber,
+        )
+        .run();
+    }
+  }
+
+  if (env.LIVE_HUB) {
+    const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName("global"));
+    await stub.fetch("https://live-hub.internal/broadcast", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(event),
+    });
+  }
+
+  if (env.NTFY_TOPIC) {
+    const ntfy = buildNtfyRequest(env.NTFY_TOPIC, event);
+    await fetch(ntfy.url, {
+      method: "POST",
+      headers: ntfy.headers,
+      body: ntfy.body,
+    });
+  }
+
+  return Response.json({ ok: true, deliveryId: event.deliveryId, summary: event.summary });
+}
 
 const MCP_API_HANDLER = createStatelessMcpApiHandler();
 const DEFAULT_HANDLER = createDefaultHandler();
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const origin = new URL(request.url).origin;
+    const url = new URL(request.url);
+
+    if (request.method === "POST" && url.pathname === "/webhooks/github") {
+      return handleGitHubWebhook(request, env);
+    }
+
     const provider = new OAuthProvider({
       apiHandlers: {
         "/mcp": MCP_API_HANDLER,
@@ -52,10 +161,9 @@ export default {
       tokenEndpoint: "/token",
       clientRegistrationEndpoint: "/register",
       resourceMetadata: {
-        resource: origin,
+        resource: url.origin,
         resource_name: "PocketCursor Cockpit",
       },
-      // Non-expiring refresh token with 30-day sliding idle window (Google Persistent Linking compatible)
       refreshTokenTTL: undefined,
       refreshTokenIdleTTL: 60 * 60 * 24 * 30,
     });
