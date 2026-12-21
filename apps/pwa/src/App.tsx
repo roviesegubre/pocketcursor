@@ -102,7 +102,7 @@ export function App() {
     const isFull = agentMode === "full";
     return [
       "Act as my hands-off agentic coding engineer using `github-task-coder`.",
-      `Mode: ${isFull ? "Full Agentic (hands-off: any feature branch, create/edit files up to 50 files / 2 MiB, open Ready PR)" : "Guarded (agent/ branch prefix, edit existing files up to 20 files / 512 KiB, open Draft PR)"}`,
+      `Mode: ${isFull ? "Full Agentic (hands-off GitHub: any feature branch, create/edit files up to 50 files / 2 MiB, Ready PR; Google Cloud LOCKED)" : "Guarded (agent/ branch prefix, Draft PR, 20 files / 512 KiB; Google Cloud UNLOCKED with IAM & Billing blocked)"}`,
       `Repo: ${repo.trim() || "roviesegubre/pocketcursor"}`,
       isFull
         ? "Branch: cut a feature branch (`feat/<slug>` or `fix/<slug>`), run full verification, open a Ready PR, and keep secrets/workflows untouched."
@@ -123,7 +123,7 @@ export function App() {
       <header class="topbar">
         <span class="brand">PocketCursor</span>
         <span class={`badge ${agentMode === "full" ? "badge-full" : ""}`}>
-          {agentMode === "full" ? "Full Agentic: ON" : "Guarded Mode"}
+          {agentMode === "full" ? "Full Agentic: ON · GCP Locked" : "Guarded Mode · GCP Ready"}
         </span>
       </header>
 
@@ -225,8 +225,8 @@ export function App() {
                   <h2>Full Agentic Coding Mode</h2>
                   <p class="muted" style={{ margin: 0 }}>
                     {agentMode === "full"
-                      ? "ON: Any feature branch, create new files, Ready PRs, up to 50 files / 2 MiB. Secrets & main branch stay protected."
-                      : "OFF (Guarded): Requires agent/ branch, Draft PRs only, existing files only, up to 20 files / 512 KiB."}
+                      ? "ON: Hands-off GitHub (any feature branch, create files, Ready PRs, 50 files / 2 MiB). Google Cloud access is LOCKED."
+                      : "OFF (Guarded): GitHub guarded (agent/ branch, Draft PRs). Google Cloud access is UNLOCKED (IAM & Billing blocked)."}
                   </p>
                 </div>
                 <button

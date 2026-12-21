@@ -2,6 +2,12 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import { getAgentMode, getPolicyForMode, setAgentMode, type AgentMode } from "./agent-mode";
 import { createDefaultHandler } from "./auth";
 import type { AuthProps, Env } from "./env";
+import {
+  GcpGuardError,
+  gcpApiRequest,
+  getGcpConfigStatus,
+  type GcpHttpMethod,
+} from "./gcp";
 import { mintGuardedWriteToken, mintReadOnlyRepoToken } from "./github-app";
 import { RestGitHubClient } from "./github-client";
 import { DEFAULT_BRANCH_PREFIX, executeGuardedPatch, type PatchProposal } from "./guardrail";
@@ -32,6 +38,39 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
       }
       const mode = await setAgentMode(env.OAUTH_KV, body.mode as AgentMode);
       return Response.json({ mode, policy: getPolicyForMode(mode) });
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/gcp/status") {
+      const mode = await getAgentMode(env.OAUTH_KV);
+      return Response.json(getGcpConfigStatus(env, mode));
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/gcp/request") {
+      const mode = await getAgentMode(env.OAUTH_KV);
+      const body = (await request.json()) as {
+        method?: GcpHttpMethod;
+        url?: string;
+        body?: unknown;
+      };
+      if (!body.url) {
+        return Response.json({ error: "url is required" }, { status: 400 });
+      }
+      try {
+        const result = await gcpApiRequest(env, mode, {
+          method: body.method ?? "GET",
+          url: body.url,
+          body: body.body,
+        });
+        return Response.json(result, { status: result.status });
+      } catch (err) {
+        if (err instanceof GcpGuardError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json(
+          { error: err instanceof Error ? err.message : "GCP request failed" },
+          { status: 500 },
+        );
+      }
     }
 
     if (request.method === "POST" && url.pathname === "/api/readonly-token") {
