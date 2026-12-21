@@ -11,14 +11,14 @@
   "kv_namespaces": [
     {
       "binding": "OAUTH_KV",
-      "id": "<YOUR_OAUTH_KV_ID>"
+      "id": "4ac94ef945d24cd99fcad7f560c0b21a"
     }
   ],
   "d1_databases": [
     {
       "binding": "COCKPIT_DB",
       "database_name": "pocketcursor",
-      "database_id": "<YOUR_D1_ID>"
+      "database_id": "92dd3a81-c175-4fd5-a355-dbf7056d4451"
     }
   ],
   "durable_objects": {
@@ -48,14 +48,14 @@
     "kv_namespaces": [
       {
         "binding": "OAUTH_KV",
-        "id": "<YOUR_PREVIEW_OAUTH_KV_ID>"
+        "id": "b67ddfb7db344e8bafa9e28a340ca657"
       }
     ],
     "d1_databases": [
       {
         "binding": "COCKPIT_DB",
         "database_name": "pocketcursor-preview",
-        "database_id": "<YOUR_PREVIEW_D1_ID>"
+        "database_id": "d013b847-a087-40e5-bf2e-24c74997949e"
       }
     ]
   }
