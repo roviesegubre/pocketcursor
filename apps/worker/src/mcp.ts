@@ -1,6 +1,7 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpHandler } from "agents/mcp";
 import { z } from "zod";
+import { getAgentMode, getPolicyForMode, setAgentMode } from "./agent-mode";
 import type { AuthProps, Env } from "./env";
 import { mintGuardedWriteToken, mintReadOnlyRepoToken } from "./github-app";
 import { RestGitHubClient } from "./github-client";
@@ -10,8 +11,32 @@ import { toPlainTextResult } from "./mcp-format";
 export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpServer {
   const server = new McpServer({
     name: "pocketcursor",
-    version: "0.1.0",
+    version: "0.2.0",
   });
+
+  server.tool(
+    "get_agent_mode",
+    "Check whether PocketCursor is currently in 'guarded' or 'full' (Full Agentic) workflow mode and view active policy limits.",
+    {},
+    async () => {
+      const mode = await getAgentMode(env.OAUTH_KV);
+      const policy = getPolicyForMode(mode);
+      return toPlainTextResult(JSON.stringify({ mode, policy }, null, 2));
+    },
+  );
+
+  server.tool(
+    "set_agent_mode",
+    "Toggle PocketCursor workflow mode between 'guarded' (agent/ prefix, Draft PRs, 20 files) and 'full' (any feature branch, Ready PRs, create new files, 50 files).",
+    {
+      mode: z.enum(["guarded", "full"]),
+    },
+    async ({ mode }) => {
+      const saved = await setAgentMode(env.OAUTH_KV, mode);
+      const policy = getPolicyForMode(saved);
+      return toPlainTextResult(JSON.stringify({ mode: saved, policy }, null, 2));
+    },
+  );
 
   server.tool(
     "mint_readonly_token",
@@ -75,7 +100,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "patch_files",
-    "Atomically validate and apply unique-match old_text -> new_text edits on an agent/ branch (force: false) and open a Draft PR.",
+    "Atomically validate and apply edits (or create new files in Full Agentic mode) on a feature branch (force: false) and open a PR.",
     {
       owner: z.string().min(1),
       repo: z.string().min(1),
@@ -88,19 +113,23 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
         .array(
           z.object({
             path: z.string().min(1),
-            oldText: z.string().min(1),
+            oldText: z.string().optional(),
             newText: z.string(),
+            create: z.boolean().optional(),
           }),
         )
         .min(1),
     },
     async (proposal) => {
+      const mode = await getAgentMode(env.OAUTH_KV);
+      const policy = getPolicyForMode(mode);
       const minted = await mintGuardedWriteToken(env, proposal.owner, proposal.repo);
       const client = new RestGitHubClient(minted.token);
       const result = await executeGuardedPatch(
         proposal,
         client,
         env.BRANCH_PREFIX?.trim() || DEFAULT_BRANCH_PREFIX,
+        policy,
       );
       return toPlainTextResult(JSON.stringify(result, null, 2));
     },

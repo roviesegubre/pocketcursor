@@ -1,4 +1,5 @@
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
+import { getAgentMode, getPolicyForMode, setAgentMode, type AgentMode } from "./agent-mode";
 import { createDefaultHandler } from "./auth";
 import type { AuthProps, Env } from "./env";
 import { mintGuardedWriteToken, mintReadOnlyRepoToken } from "./github-app";
@@ -19,6 +20,20 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
     const url = new URL(request.url);
     const props = (ctx as ExecutionContext & { props?: AuthProps }).props;
 
+    if (request.method === "GET" && url.pathname === "/api/settings/mode") {
+      const mode = await getAgentMode(env.OAUTH_KV);
+      return Response.json({ mode, policy: getPolicyForMode(mode) });
+    }
+
+    if (request.method === "PUT" && url.pathname === "/api/settings/mode") {
+      const body = (await request.json()) as { mode?: string };
+      if (body.mode !== "guarded" && body.mode !== "full") {
+        return Response.json({ error: "mode must be 'guarded' or 'full'" }, { status: 400 });
+      }
+      const mode = await setAgentMode(env.OAUTH_KV, body.mode as AgentMode);
+      return Response.json({ mode, policy: getPolicyForMode(mode) });
+    }
+
     if (request.method === "POST" && url.pathname === "/api/readonly-token") {
       const body = (await request.json()) as { owner?: string; repo?: string };
       if (!body.owner || !body.repo) {
@@ -30,12 +45,15 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
 
     if (request.method === "POST" && url.pathname === "/api/propose-commit") {
       const proposal = (await request.json()) as PatchProposal;
+      const mode = await getAgentMode(env.OAUTH_KV);
+      const policy = getPolicyForMode(mode);
       const minted = await mintGuardedWriteToken(env, proposal.owner, proposal.repo);
       const client = new RestGitHubClient(minted.token);
       const result = await executeGuardedPatch(
         proposal,
         client,
         env.BRANCH_PREFIX?.trim() || DEFAULT_BRANCH_PREFIX,
+        policy,
       );
       return Response.json(result);
     }
