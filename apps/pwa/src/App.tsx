@@ -1,8 +1,11 @@
-import { useMemo, useState } from "preact/hooks";
+import { useEffect, useMemo, useState } from "preact/hooks";
 import { DiffView } from "./DiffView";
 import { parseConflicts, resolveConflicts, type ConflictChoice } from "./conflicts";
 
 type TabId = "diff" | "conflicts" | "preview" | "agent";
+type AgentMode = "guarded" | "full";
+
+const MODE_STORAGE_KEY = "pocketcursor:agent_mode";
 
 const SAMPLE_ORIGINAL = `export function greeting(name: string): string {
   return "Hello, " + name;
@@ -22,8 +25,18 @@ const SAMPLE_CONFLICT = `export const mode =
 >>>>>>> agent/pwa-config
 `;
 
+function loadSavedMode(): AgentMode {
+  try {
+    return localStorage.getItem(MODE_STORAGE_KEY) === "full" ? "full" : "guarded";
+  } catch {
+    return "guarded";
+  }
+}
+
 export function App() {
-  const [tab, setTab] = useState<TabId>("diff");
+  const [tab, setTab] = useState<TabId>("agent");
+  const [agentMode, setAgentMode] = useState<AgentMode>(loadSavedMode);
+  const [syncStatus, setSyncStatus] = useState<string>("");
   const [diffText, setDiffText] = useState(SAMPLE_MODIFIED);
   const [conflictText, setConflictText] = useState(SAMPLE_CONFLICT);
   const [choices, setChoices] = useState<Record<number, ConflictChoice>>({});
@@ -33,6 +46,51 @@ export function App() {
   const [taskSpec, setTaskSpec] = useState("");
   const [copied, setCopied] = useState(false);
 
+  useEffect(() => {
+    void (async () => {
+      try {
+        const res = await fetch("/api/settings/mode");
+        if (!res.ok) return;
+        const data = (await res.json()) as { mode?: string };
+        if (data.mode === "full" || data.mode === "guarded") {
+          setAgentMode(data.mode);
+          try {
+            localStorage.setItem(MODE_STORAGE_KEY, data.mode);
+          } catch {
+            // ignore storage errors
+          }
+        }
+      } catch {
+        // offline or unauthenticated; keep local preference
+      }
+    })();
+  }, []);
+
+  async function toggleAgentMode() {
+    const next: AgentMode = agentMode === "full" ? "guarded" : "full";
+    setAgentMode(next);
+    try {
+      localStorage.setItem(MODE_STORAGE_KEY, next);
+    } catch {
+      // ignore storage errors
+    }
+    setSyncStatus("Saving...");
+    try {
+      const res = await fetch("/api/settings/mode", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ mode: next }),
+      });
+      if (res.ok) {
+        setSyncStatus("Synced to Worker KV");
+      } else {
+        setSyncStatus("Saved locally (sign in via OAuth to sync Worker KV)");
+      }
+    } catch {
+      setSyncStatus("Saved locally");
+    }
+  }
+
   const hunks = useMemo(() => parseConflicts(conflictText), [conflictText]);
   const resolved = useMemo(
     () => resolveConflicts(conflictText, choices),
@@ -41,14 +99,18 @@ export function App() {
 
   const generatedPrompt = useMemo(() => {
     const task = taskSpec.trim() || "<describe the feature or fix>";
+    const isFull = agentMode === "full";
     return [
       "Act as my hands-off agentic coding engineer using `github-task-coder`.",
+      `Mode: ${isFull ? "Full Agentic (hands-off: any feature branch, create/edit files up to 50 files / 2 MiB, open Ready PR)" : "Guarded (agent/ branch prefix, edit existing files up to 20 files / 512 KiB, open Draft PR)"}`,
       `Repo: ${repo.trim() || "roviesegubre/pocketcursor"}`,
-      "Branch: cut a new `agent/<slug>` branch (never push to `main`).",
+      isFull
+        ? "Branch: cut a feature branch (`feat/<slug>` or `fix/<slug>`), run full verification, open a Ready PR, and keep secrets/workflows untouched."
+        : "Branch: cut a new `agent/<slug>` branch (never push to `main`) and open a Draft PR.",
       "Verify: run `pnpm exec oxlint --type-aware --type-check && pnpm exec vitest run && pnpm build`.",
       `Task: ${task}`,
     ].join("\n");
-  }, [repo, taskSpec]);
+  }, [agentMode, repo, taskSpec]);
 
   async function copyPrompt() {
     await navigator.clipboard.writeText(generatedPrompt);
@@ -60,7 +122,9 @@ export function App() {
     <div class="app">
       <header class="topbar">
         <span class="brand">PocketCursor</span>
-        <span class="badge">PWA · Slice 2</span>
+        <span class={`badge ${agentMode === "full" ? "badge-full" : ""}`}>
+          {agentMode === "full" ? "Full Agentic: ON" : "Guarded Mode"}
+        </span>
       </header>
 
       <main class="main">
@@ -154,31 +218,56 @@ export function App() {
         )}
 
         {tab === "agent" && (
-          <section class="card">
-            <h2>Agent Deck Prompt Builder</h2>
-            <p class="muted">
-              Generates a clean, ready-to-paste Gemini Task prompt targeting an isolated <code>agent/</code> branch.
-            </p>
-            <input
-              type="text"
-              value={repo}
-              onInput={(e) => setRepo((e.currentTarget as HTMLInputElement).value)}
-              aria-label="Repository name"
-            />
-            <div style={{ height: "8px" }} />
-            <textarea
-              placeholder="Describe the feature or bug fix..."
-              value={taskSpec}
-              onInput={(e) => setTaskSpec((e.currentTarget as HTMLTextAreaElement).value)}
-              aria-label="Task specification"
-            />
-            <div class="code-block">{generatedPrompt}</div>
-            <div class="btn-row">
-              <button class="primary" onClick={copyPrompt}>
-                {copied ? "Copied!" : "Copy Task Prompt"}
-              </button>
-            </div>
-          </section>
+          <>
+            <section class="card">
+              <div class="toggle-row">
+                <div>
+                  <h2>Full Agentic Coding Mode</h2>
+                  <p class="muted" style={{ margin: 0 }}>
+                    {agentMode === "full"
+                      ? "ON: Any feature branch, create new files, Ready PRs, up to 50 files / 2 MiB. Secrets & main branch stay protected."
+                      : "OFF (Guarded): Requires agent/ branch, Draft PRs only, existing files only, up to 20 files / 512 KiB."}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={agentMode === "full"}
+                  class={`switch-btn ${agentMode === "full" ? "on" : ""}`}
+                  onClick={() => void toggleAgentMode()}
+                >
+                  {agentMode === "full" ? "ON" : "OFF"}
+                </button>
+              </div>
+              {syncStatus && <p class="muted" style={{ marginTop: "8px", marginBottom: 0 }}>{syncStatus}</p>}
+            </section>
+
+            <section class="card">
+              <h2>Agent Deck Prompt Builder</h2>
+              <p class="muted">
+                Generates a ready-to-paste Gemini Task prompt matched to your active mode.
+              </p>
+              <input
+                type="text"
+                value={repo}
+                onInput={(e) => setRepo((e.currentTarget as HTMLInputElement).value)}
+                aria-label="Repository name"
+              />
+              <div style={{ height: "8px" }} />
+              <textarea
+                placeholder="Describe the feature or bug fix..."
+                value={taskSpec}
+                onInput={(e) => setTaskSpec((e.currentTarget as HTMLTextAreaElement).value)}
+                aria-label="Task specification"
+              />
+              <div class="code-block">{generatedPrompt}</div>
+              <div class="btn-row">
+                <button class="primary" onClick={() => void copyPrompt()}>
+                  {copied ? "Copied!" : "Copy Task Prompt"}
+                </button>
+              </div>
+            </section>
+          </>
         )}
       </main>
 

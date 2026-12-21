@@ -51,6 +51,33 @@ body {
   border: 1px solid var(--border);
 }
 
+.badge-full {
+  background: rgba(63, 185, 80, 0.16);
+  color: var(--ok);
+  border-color: var(--ok);
+}
+
+.toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.switch-btn {
+  min-width: 72px;
+  min-height: 44px;
+  border-radius: 999px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+.switch-btn.on {
+  background: #238636;
+  border-color: #3fb950;
+  color: #ffffff;
+}
+
 .main {
   flex: 1;
   padding: 14px;

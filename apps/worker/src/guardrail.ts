@@ -1,11 +1,18 @@
-export const MAX_FILES_PER_PATCH = 20;
-export const MAX_FILE_BYTES = 512 * 1024; // 512 KiB
+import {
+  GUARDED_POLICY,
+  type AgentMode,
+  type AgentModePolicy,
+} from "./agent-mode";
+
+export const MAX_FILES_PER_PATCH = GUARDED_POLICY.maxFilesPerPatch;
+export const MAX_FILE_BYTES = GUARDED_POLICY.maxFileBytes;
 export const DEFAULT_BRANCH_PREFIX = "agent/";
 
 export interface FilePatchEdit {
   path: string;
-  oldText: string;
+  oldText?: string;
   newText: string;
+  create?: boolean;
 }
 
 export interface PatchProposal {
@@ -25,7 +32,8 @@ export interface GuardedCommitResult {
   commitSha: string;
   pullRequestNumber: number;
   pullRequestUrl: string;
-  draft: true;
+  draft: boolean;
+  mode: AgentMode;
   filesUpdated: string[];
 }
 
@@ -61,7 +69,7 @@ export interface GitHubWriteClient {
     baseBranch: string,
     title: string,
     body: string,
-    draft: true,
+    draft: boolean,
   ): Promise<{ number: number; htmlUrl: string }>;
 }
 
@@ -117,6 +125,7 @@ export function validateTargetBranch(
   branch: string,
   defaultBranch: string,
   requiredPrefix = DEFAULT_BRANCH_PREFIX,
+  requireBranchPrefix = true,
 ): void {
   const trimmed = branch.trim();
   if (!trimmed) {
@@ -129,7 +138,7 @@ export function validateTargetBranch(
   if (RESERVED_BRANCHES.has(lower) || lower === defaultBranch.trim().toLowerCase()) {
     throw new Error(`Direct writes to protected/default branch '${trimmed}' are forbidden.`);
   }
-  if (!trimmed.startsWith(requiredPrefix) || trimmed.length <= requiredPrefix.length) {
+  if (requireBranchPrefix && (!trimmed.startsWith(requiredPrefix) || trimmed.length <= requiredPrefix.length)) {
     throw new Error(`Target branch '${trimmed}' must start with required prefix '${requiredPrefix}'.`);
   }
 }
@@ -139,6 +148,7 @@ export function applyUniquePatch(
   originalContent: string,
   oldText: string,
   newText: string,
+  maxFileBytes = MAX_FILE_BYTES,
 ): string {
   if (!oldText) {
     throw new Error(`oldText must be non-empty for unique patch verification on ${filePath}.`);
@@ -156,9 +166,10 @@ export function applyUniquePatch(
     newText +
     originalContent.slice(firstIdx + oldText.length);
   const byteLength = new TextEncoder().encode(updated).byteLength;
-  if (byteLength > MAX_FILE_BYTES) {
+  if (byteLength > maxFileBytes) {
+    const limitLabel = maxFileBytes === MAX_FILE_BYTES ? "512 KiB" : `${Math.round(maxFileBytes / 1024)} KiB`;
     throw new Error(
-      `Patch rejected on ${filePath}: resulting file size (${byteLength} bytes) exceeds 512 KiB limit.`,
+      `Patch rejected on ${filePath}: resulting file size (${byteLength} bytes) exceeds ${limitLabel} limit.`,
     );
   }
   return updated;
@@ -168,20 +179,26 @@ export function validatePatchMetadata(
   proposal: PatchProposal,
   defaultBranch: string,
   requiredPrefix = DEFAULT_BRANCH_PREFIX,
+  policy: AgentModePolicy = GUARDED_POLICY,
 ): void {
-  validateTargetBranch(proposal.branch, defaultBranch, requiredPrefix);
+  validateTargetBranch(proposal.branch, defaultBranch, requiredPrefix, policy.requireBranchPrefix);
 
   if (!proposal.edits.length) {
     throw new Error("Patch proposal must include at least one file edit.");
   }
-  if (proposal.edits.length > MAX_FILES_PER_PATCH) {
+  if (proposal.edits.length > policy.maxFilesPerPatch) {
     throw new Error(
-      `Patch proposal contains ${proposal.edits.length} files, exceeding the max of ${MAX_FILES_PER_PATCH}.`,
+      `Patch proposal contains ${proposal.edits.length} files, exceeding the max of ${policy.maxFilesPerPatch}.`,
     );
   }
 
   const seenPaths = new Set<string>();
   const encoder = new TextEncoder();
+  const limitLabel =
+    policy.maxFileBytes === MAX_FILE_BYTES
+      ? "512 KiB"
+      : `${Math.round(policy.maxFileBytes / 1024)} KiB`;
+
   for (const edit of proposal.edits) {
     const normalized = normalizeRepoPath(edit.path);
     const check = isBlockedPath(normalized);
@@ -193,8 +210,12 @@ export function validatePatchMetadata(
     }
     seenPaths.add(normalized);
 
-    if (encoder.encode(edit.newText).byteLength > MAX_FILE_BYTES) {
-      throw new Error(`Patch payload for ${normalized} exceeds 512 KiB limit.`);
+    if (edit.create && !policy.allowCreateFiles) {
+      throw new Error(`Creating new file '${normalized}' requires Full Agentic mode.`);
+    }
+
+    if (encoder.encode(edit.newText).byteLength > policy.maxFileBytes) {
+      throw new Error(`Patch payload for ${normalized} exceeds ${limitLabel} limit.`);
     }
   }
 }
@@ -203,9 +224,10 @@ export async function executeGuardedPatch(
   proposal: PatchProposal,
   client: GitHubWriteClient,
   requiredPrefix = DEFAULT_BRANCH_PREFIX,
+  policy: AgentModePolicy = GUARDED_POLICY,
 ): Promise<GuardedCommitResult> {
   const defaultBranch = await client.getDefaultBranch(proposal.owner, proposal.repo);
-  validatePatchMetadata(proposal, defaultBranch, requiredPrefix);
+  validatePatchMetadata(proposal, defaultBranch, requiredPrefix, policy);
 
   const baseBranch = proposal.baseBranch?.trim() || defaultBranch;
   const existingBranchSha = await client.getRefSha(proposal.owner, proposal.repo, proposal.branch);
@@ -218,6 +240,10 @@ export async function executeGuardedPatch(
   const stagedFiles: Array<{ path: string; content: string }> = [];
   for (const edit of proposal.edits) {
     const normalizedPath = normalizeRepoPath(edit.path);
+    if (edit.create && policy.allowCreateFiles) {
+      stagedFiles.push({ path: normalizedPath, content: edit.newText });
+      continue;
+    }
     const originalContent = await client.getFileContent(
       proposal.owner,
       proposal.repo,
@@ -227,13 +253,14 @@ export async function executeGuardedPatch(
     const updatedContent = applyUniquePatch(
       normalizedPath,
       originalContent,
-      edit.oldText,
+      edit.oldText ?? "",
       edit.newText,
+      policy.maxFileBytes,
     );
     stagedFiles.push({ path: normalizedPath, content: updatedContent });
   }
 
-  // Phase 2: Write blobs, tree, commit, non-force ref update, and Draft PR
+  // Phase 2: Write blobs, tree, commit, non-force ref update, and PR
   const treeEntries: Array<{ path: string; sha: string }> = [];
   for (const file of stagedFiles) {
     const blobSha = await client.createBlob(proposal.owner, proposal.repo, file.content);
@@ -258,8 +285,11 @@ export async function executeGuardedPatch(
     proposal.branch,
     baseBranch,
     proposal.prTitle,
-    proposal.prBody ?? "Automated Draft PR created via PocketCursor guardrail.",
-    true,
+    proposal.prBody ??
+      (policy.draftPr
+        ? "Automated Draft PR created via PocketCursor guardrail."
+        : "Automated PR created via PocketCursor Full Agentic mode."),
+    policy.draftPr,
   );
 
   return {
@@ -268,7 +298,8 @@ export async function executeGuardedPatch(
     commitSha,
     pullRequestNumber: pr.number,
     pullRequestUrl: pr.htmlUrl,
-    draft: true,
+    draft: policy.draftPr,
+    mode: policy.mode,
     filesUpdated: stagedFiles.map((f) => f.path),
   };
 }

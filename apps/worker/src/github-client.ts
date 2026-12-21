@@ -184,7 +184,7 @@ export class RestGitHubClient implements GitHubWriteClient {
     baseBranch: string,
     title: string,
     body: string,
-    draft: true,
+    draft: boolean,
   ): Promise<{ number: number; htmlUrl: string }> {
     const existing = await this.request<Array<{ number: number; html_url: string }>>(
       `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&head=${encodeURIComponent(`${owner}:${headBranch}`)}`,
