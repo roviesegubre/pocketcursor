@@ -1,0 +1,14 @@
+node_modules/
+.venv/
+__pycache__/
+.wrangler/
+dist/
+.dev.vars
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
