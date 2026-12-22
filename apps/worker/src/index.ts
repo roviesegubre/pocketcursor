@@ -200,12 +200,56 @@ async function handleGitHubWebhook(request: Request, env: Env): Promise<Response
 const MCP_API_HANDLER = createStatelessMcpApiHandler();
 const DEFAULT_HANDLER = createDefaultHandler();
 
+const MCP_CORS_HEADERS: Record<string, string> = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+  "Access-Control-Allow-Headers":
+    "Authorization, Content-Type, Accept, Mcp-Protocol-Version, Mcp-Session-Id",
+  "Access-Control-Expose-Headers": "WWW-Authenticate, Mcp-Session-Id",
+};
+
+function isMcpOrDiscoveryPath(pathname: string): boolean {
+  return pathname === "/mcp" || pathname.startsWith("/.well-known/");
+}
+
+function withMcpCors(response: Response): Response {
+  const headers = new Headers(response.headers);
+  for (const [key, value] of Object.entries(MCP_CORS_HEADERS)) {
+    headers.set(key, value);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
 
     if (request.method === "POST" && url.pathname === "/webhooks/github") {
       return handleGitHubWebhook(request, env);
+    }
+
+    if (request.method === "OPTIONS" && isMcpOrDiscoveryPath(url.pathname)) {
+      return new Response(null, { status: 204, headers: MCP_CORS_HEADERS });
+    }
+
+    // RFC 9728 path-specific Protected Resource Metadata for clients probing /mcp.
+    if (
+      request.method === "GET" &&
+      (url.pathname === "/.well-known/oauth-protected-resource/mcp" ||
+        url.pathname === "/.well-known/oauth-protected-resource/mcp/")
+    ) {
+      return withMcpCors(
+        Response.json({
+          resource: url.origin,
+          authorization_servers: [url.origin],
+          bearer_methods_supported: ["header"],
+          resource_name: "PocketCursor Cockpit",
+        }),
+      );
     }
 
     const provider = new OAuthProvider({
@@ -224,6 +268,7 @@ export default {
       refreshTokenTTL: undefined,
       refreshTokenIdleTTL: 60 * 60 * 24 * 30,
     });
-    return provider.fetch(request, env, ctx);
+    const response = await provider.fetch(request, env, ctx);
+    return isMcpOrDiscoveryPath(url.pathname) ? withMcpCors(response) : response;
   },
 } satisfies ExportedHandler<Env>;
