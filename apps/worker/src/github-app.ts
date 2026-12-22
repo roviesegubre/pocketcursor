@@ -108,7 +108,7 @@ async function mintInstallationToken(
   owner: string,
   repo: string,
   permissions: Record<string, string>,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
 ): Promise<ScopedInstallationToken> {
   const jwt = await createGitHubAppJwt(env.GITHUB_APP_ID, env.GITHUB_APP_PRIVATE_KEY);
   const installationId = await resolveRepoInstallationId(jwt, owner, repo, fetchImpl);
@@ -158,7 +158,7 @@ export async function mintReadOnlyRepoToken(
   env: Pick<Env, "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY">,
   owner: string,
   repo: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
 ): Promise<ScopedInstallationToken> {
   return mintInstallationToken(
     env,
@@ -183,7 +183,7 @@ export async function mintGuardedWriteToken(
   env: Pick<Env, "GITHUB_APP_ID" | "GITHUB_APP_PRIVATE_KEY">,
   owner: string,
   repo: string,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
 ): Promise<ScopedInstallationToken> {
   return mintInstallationToken(
     env,

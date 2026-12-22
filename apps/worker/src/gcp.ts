@@ -198,7 +198,7 @@ export async function createGcpServiceAccountJwt(
 export async function mintGcpAccessToken(
   env: Env,
   mode: AgentMode,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
 ): Promise<{ accessToken: string; expiresIn: number }> {
   const status = getGcpConfigStatus(env, mode);
   if (!status.guardedModeActive) {
@@ -242,7 +242,7 @@ export async function gcpApiRequest(
   env: Env,
   mode: AgentMode,
   options: GcpApiRequestOptions,
-  fetchImpl: typeof fetch = fetch,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
 ): Promise<GcpApiResponse> {
   const method = (options.method ?? "GET").toUpperCase() as GcpHttpMethod;
   const parsedUrl = assertGcpRequestAllowed(mode, options.url, method);

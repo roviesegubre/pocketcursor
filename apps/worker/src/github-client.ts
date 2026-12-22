@@ -17,9 +17,12 @@ export class RestGitHubClient implements GitHubWriteClient {
   private readonly token: string;
   private readonly fetchImpl: typeof fetch;
 
-  constructor(token: string, fetchImpl: typeof fetch = fetch) {
+  constructor(
+    token: string,
+    fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+  ) {
     this.token = token;
-    this.fetchImpl = fetchImpl;
+    this.fetchImpl = fetchImpl === globalThis.fetch ? (...args) => globalThis.fetch(...args) : fetchImpl;
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
