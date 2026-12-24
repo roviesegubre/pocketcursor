@@ -24,7 +24,7 @@
 - **Registered Agent Directory:** `pocketcursor-architect` (`[PC-BUS] to:pocketcursor-architect`) and `inkdrop-builder` (`[PC-BUS] to:inkdrop-builder`).
 - **Gemini Scheduled Actions Active:**
   - `Check PocketCursor PRs and CI` (daily around 9:00 AM, conditional)
-  - `Wake PocketCursor Agent Bus` (email-triggered strictly on `subject:"[PC-BUS] to:pocketcursor-architect"` — only claims tasks for `pocketcursor-architect`; other roles should create their own dedicated `subject:"[PC-BUS] to:<role>"` listener in their own chat)
+  - `Wake PocketCursor Agent Bus` (email-triggered strictly on `subject:(PC-BUS pocketcursor-architect)` — only claims tasks for `pocketcursor-architect`; other roles should create their own dedicated `subject:(PC-BUS <role>)` listener in their own chat (avoid quoted `subject:"[PC-BUS] to:<role>"`, which returns 0 matches in Gmail search))
 - **Secrets verified (8 encrypted):** `COOKIE_ENCRYPTION_KEY`, `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GCP_PROJECT_ID`, `GCP_CLIENT_EMAIL`, `GCP_PRIVATE_KEY`.
 
 ## Optional Follow-Ups
