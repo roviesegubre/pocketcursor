@@ -448,7 +448,40 @@ export async function maybeSendBusWakePing(
         : {}),
     }),
   });
-  return { sent: res.ok, status: res.status };
+
+  if (!res.ok) {
+    return { sent: false, status: res.status, reason: `http_${res.status}` };
+  }
+
+  const contentType = res.headers.get("content-type") ?? "";
+  if (contentType.includes("application/json")) {
+    try {
+      const data = (await res.json()) as { ok?: boolean; error?: string };
+      if (data.ok === false) {
+        return {
+          sent: false,
+          status: res.status,
+          reason:
+            typeof data.error === "string" && data.error.trim()
+              ? data.error.trim()
+              : "webhook_returned_not_ok",
+        };
+      }
+      return { sent: true, status: res.status };
+    } catch {
+      return { sent: false, status: res.status, reason: "invalid_webhook_json" };
+    }
+  }
+
+  if (contentType.includes("text/html")) {
+    return {
+      sent: false,
+      status: res.status,
+      reason: "webhook_returned_html_check_webapp_access",
+    };
+  }
+
+  return { sent: true, status: res.status };
 }
 
 export async function getAgentBusOverview(
