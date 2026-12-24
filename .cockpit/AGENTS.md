@@ -20,7 +20,7 @@
   - `hub.ts` + `hub-logic.ts`: GitHub HMAC-SHA256 webhook verifier and `CockpitLiveHub` hibernating SQLite Durable Object.
 - **`apps/pwa/`:** Vite + Preact + TypeScript 5-tab mobile PWA (`Diff`, `Conflicts`, `Preview`, `Agent`, `Team`).
 - **`migrations/`:** `0001_init.sql` (`webhook_events`, `pr_states`, `push_subscriptions`) and `0002_agent_bus.sql` (`agent_directory`, `agent_tasks`, `agent_messages`).
-- **`scripts/gas-bus-doorbell/`:** Optional `$0` Google Apps Script Web App (`Code.gs`) for secret-free `[PC-BUS] to:<role>` Gmail wake pings.
+- **`scripts/gas-bus-doorbell/`:** Live `$0` Google Apps Script Web App (`Code.gs`, deployed via `roviesegubre/gas-bridge`) for secret-free `[PC-BUS] to:<role>` Gmail wake pings. Each role chat should use its own dedicated email-triggered Scheduled Action (`subject:"[PC-BUS] to:<role>"`) so listeners never claim another role's tasks.
 
 ## Security & Git Rules
 - Never push directly to `main` or `master`; always cut `feat/<slug>`, `fix/<slug>`, or `docs/<slug>` branches and open a PR.
