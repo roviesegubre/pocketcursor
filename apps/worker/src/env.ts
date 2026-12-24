@@ -12,6 +12,9 @@ export interface Env {
   ASSETS?: Fetcher;
   COCKPIT_DB?: D1Database;
   LIVE_HUB?: DurableObjectNamespace;
+  AI?: Ai;
+  BUS_WAKE_WEBHOOK_URL?: string;
+  BUS_WAKE_WEBHOOK_SECRET?: string;
   ALLOWED_GITHUB_LOGINS?: string;
   BRANCH_PREFIX?: string;
   ENVIRONMENT?: string;

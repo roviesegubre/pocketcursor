@@ -1,7 +1,18 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpHandler } from "agents/mcp";
 import { z } from "zod";
+import {
+  claimAgentTask,
+  completeAgentTask,
+  listAgentDirectory,
+  maybeSendBusWakePing,
+  postAgentMessage,
+  readAgentThread,
+  registerAgent,
+  requireBusDb,
+} from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode } from "./agent-mode";
+import { runWorkersAiScout } from "./scout";
 import type { AuthProps, Env } from "./env";
 import { gcpApiRequest, getGcpConfigStatus, resolveGcpProjectId } from "./gcp";
 import { mintGuardedWriteToken, mintReadOnlyRepoToken } from "./github-app";
@@ -12,7 +23,7 @@ import { toPlainTextResult } from "./mcp-format";
 export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpServer {
   const server = new McpServer({
     name: "pocketcursor",
-    version: "0.3.0",
+    version: "0.4.0",
   });
 
   server.tool(
@@ -288,6 +299,119 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       const client = new RestGitHubClient(minted.token);
       const summary = await client.getPullRequestStatus(owner, repo, prNumber);
       return toPlainTextResult(summary);
+    },
+  );
+
+  // --- Agent Bus (D1 Mailbox + Directory) & Read-Only Workers AI Scout ---
+
+  server.tool(
+    "agent_register",
+    "Register or update an agent role address in PocketCursor's D1 Agent Directory so other chats/tasks can discover and message it.",
+    {
+      address: z.string().min(2).max(40),
+      description: z.string().min(1),
+      wakeMode: z.enum(["manual", "email", "poll"]).default("manual"),
+    },
+    async ({ address, description, wakeMode }) => {
+      const db = requireBusDb(env);
+      const entry = await registerAgent(db, { address, description, wakeMode });
+      return toPlainTextResult(JSON.stringify(entry, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_list_directory",
+    "List all registered agent role addresses, descriptions, wake modes, and trigger tags in PocketCursor.",
+    {},
+    async () => {
+      const db = requireBusDb(env);
+      const entries = await listAgentDirectory(db);
+      return toPlainTextResult(JSON.stringify({ agents: entries }, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_post_message",
+    "Post a message (and optional pending/blocked task) to another agent address in D1 with hop-limit guardrails (default max 3, hard cap 5).",
+    {
+      fromAddress: z.string().min(2).max(40),
+      toAddress: z.string().min(2).max(40),
+      body: z.string().min(1),
+      threadId: z.string().optional(),
+      title: z.string().optional(),
+      maxHops: z.number().int().min(1).max(5).optional(),
+      dependsOn: z.string().optional(),
+      createTask: z.boolean().default(true),
+    },
+    async (args) => {
+      const db = requireBusDb(env);
+      const posted = await postAgentMessage(db, args);
+      const wake = await maybeSendBusWakePing(env, posted);
+      return toPlainTextResult(JSON.stringify({ ...posted, wake }, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_claim_task",
+    "Atomically claim a specific unblocked task (or the oldest unblocked pending task for an agent address) so two workers never grab the same task.",
+    {
+      claimedBy: z.string().min(2).max(40),
+      taskId: z.string().optional(),
+      toAddress: z.string().min(2).max(40).optional(),
+    },
+    async ({ claimedBy, taskId, toAddress }) => {
+      const db = requireBusDb(env);
+      const result = await claimAgentTask(db, { claimedBy, taskId, toAddress });
+      return toPlainTextResult(JSON.stringify(result, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_complete_task",
+    "Mark a claimed Agent Bus task as 'done' or 'needs_human' with a concise result summary.",
+    {
+      taskId: z.string().min(1),
+      resultSummary: z.string().min(1),
+      status: z.enum(["done", "needs_human"]).default("done"),
+    },
+    async ({ taskId, resultSummary, status }) => {
+      const db = requireBusDb(env);
+      const updated = await completeAgentTask(db, { taskId, resultSummary, status });
+      return toPlainTextResult(JSON.stringify(updated, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_read_thread",
+    "Read the full ordered message history and task states for an Agent Bus thread in D1.",
+    {
+      threadId: z.string().min(1),
+    },
+    async ({ threadId }) => {
+      const db = requireBusDb(env);
+      const thread = await readAgentThread(db, threadId);
+      return toPlainTextResult(JSON.stringify(thread, null, 2));
+    },
+  );
+
+  server.tool(
+    "swarm_scout",
+    "Run a fast, strictly read-only Workers AI scout subagent (10K free Neurons/day) on up to 4 repo files, a PR status, or inline logs. Automatically queues a fallback task into D1 if Workers AI hits a 429/quota limit.",
+    {
+      prompt: z.string().min(1),
+      owner: z.string().min(1).optional(),
+      repo: z.string().min(1).optional(),
+      ref: z.string().optional(),
+      paths: z.array(z.string().min(1)).max(4).optional(),
+      prNumber: z.number().int().positive().optional(),
+      contextText: z.string().optional(),
+      model: z.string().optional(),
+      fallbackToAddress: z.string().min(2).max(40).optional(),
+      threadId: z.string().optional(),
+    },
+    async (args) => {
+      const result = await runWorkersAiScout(env, args);
+      return toPlainTextResult(JSON.stringify(result, null, 2));
     },
   );
 

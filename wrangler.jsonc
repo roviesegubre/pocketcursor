@@ -21,6 +21,9 @@
       "database_id": "92dd3a81-c175-4fd5-a355-dbf7056d4451"
     }
   ],
+  "ai": {
+    "binding": "AI"
+  },
   "durable_objects": {
     "bindings": [
       {
@@ -40,6 +43,9 @@
     "BRANCH_PREFIX": "agent/"
   },
   "previews": {
+    "ai": {
+      "binding": "AI"
+    },
     "vars": {
       "ENVIRONMENT": "preview",
       "ALLOWED_GITHUB_LOGINS": "roviesegubre",
