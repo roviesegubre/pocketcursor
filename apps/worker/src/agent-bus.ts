@@ -443,7 +443,42 @@ export async function maybeSendBusWakePing(
       taskId: posted.taskId,
       hop: posted.hopCount,
       triggerTag: posted.triggerTag,
+      ...(env.BUS_WAKE_WEBHOOK_SECRET?.trim()
+        ? { secret: env.BUS_WAKE_WEBHOOK_SECRET.trim() }
+        : {}),
     }),
   });
   return { sent: res.ok, status: res.status };
+}
+
+export async function getAgentBusOverview(
+  db: D1Database,
+  limit = 25,
+): Promise<{
+  agents: AgentDirectoryEntry[];
+  tasks: AgentTaskRow[];
+  messages: AgentMessageRow[];
+}> {
+  const safeLimit = Math.max(1, Math.min(50, Math.floor(limit)));
+  const [agentsRes, tasksRes, messagesRes] = await Promise.all([
+    db
+      .prepare(
+        "SELECT address, description, wake_mode, trigger_tag, updated_at FROM agent_directory ORDER BY address ASC",
+      )
+      .all<AgentDirectoryEntry>(),
+    db
+      .prepare("SELECT * FROM agent_tasks ORDER BY updated_at DESC LIMIT ?")
+      .bind(safeLimit)
+      .all<AgentTaskRow>(),
+    db
+      .prepare("SELECT * FROM agent_messages ORDER BY id DESC LIMIT ?")
+      .bind(safeLimit)
+      .all<AgentMessageRow>(),
+  ]);
+
+  return {
+    agents: agentsRes.results,
+    tasks: tasksRes.results,
+    messages: messagesRes.results,
+  };
 }
