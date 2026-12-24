@@ -1,34 +1,30 @@
 # PocketCursor Handoff
 
-## Status: Live & Merged on `main` (`dc39e9a`)
-- **PR #1 (`ed912f8`):** Slice 1 Worker backend (`OAuthProvider`, GitHub App PKCS#8 RS256 minter, RepoPatch guardrail, stateless `/mcp`).
-- **PR #2 & #3 (`5d9f2f7`):** Slice 2 Mobile PWA (`apps/pwa/`) + Slice 3 D1 schema, HMAC-SHA256 webhooks, Hibernating Durable Object (`CockpitLiveHub`), and optional `ntfy.sh` alerts.
-- **PR #4 (`38174f7`):** Docs sync with initial live deployment.
+## Status: Live & Merged on `main` (`286676f`)
+- **PR #1–#4:** Core Worker backend, Mobile PWA, Real-Time Hub (D1 + Durable Object), and initial docs sync.
 - **PR #5 (`cdaea2b`):** Guarded vs. Full Agentic Mode ON/OFF switch (`OAUTH_KV`, `/api/settings/mode`, `get_agent_mode` / `set_agent_mode`, PWA switch).
-- **PR #6 (`dc39e9a`):** Guarded-Mode-only Google Cloud Platform access (`gcp.ts`, `/api/gcp/status`, `/api/gcp/request`, 8 `gcp_*` MCP tools, PWA GCP lock indicator).
+- **PR #6–#7 (`dc39e9a`, `fd2f3a9`):** Guarded-Mode-only Google Cloud Platform access (`gcp.ts`, 8 `gcp_*` MCP tools) and docs sync.
+- **PR #8 (`bcebb7c`):** RFC 9728 `/.well-known/oauth-protected-resource/mcp` discovery endpoint and CORS headers for Gemini Custom Connected Apps.
+- **PR #9 (`7b3dc5f`):** Wrapped default `fetch` calls across `github-client.ts`, `github-app.ts`, and `gcp.ts` to fix Cloudflare Workers `Illegal invocation` errors.
+- **PR #10 (`7b797f3`):** Slice 1 Hybrid Multi-Agent backend — `migrations/0002_agent_bus.sql`, D1 Agent Bus (`agent-bus.ts`, 6 MCP tools), and Workers AI read-only scout (`scout.ts`, `env.AI` binding, `swarm_scout` with automatic `429` fallback to D1).
+- **PR #11 (`286676f`):** Slice 2 Mobile PWA **Team** tab, `/api/bus/*` REST endpoints, `CockpitLiveHub` bus broadcasts, and optional `$0` Apps Script Gmail doorbell (`scripts/gas-bus-doorbell/Code.gs`).
 
-## Live Cloudflare & GCP Resources (`roviesegubre@gmail.com`)
-- **Worker URL:** `https://pocketcursor-cockpit.roviesegubre.workers.dev`
+## Live Cloudflare, GCP & Gemini Resources (`roviesegubre@gmail.com`)
+- **Worker / PWA URL:** `https://pocketcursor-cockpit.roviesegubre.workers.dev`
+- **MCP Endpoint (Connected in Gemini Custom Apps):** `https://pocketcursor-cockpit.roviesegubre.workers.dev/mcp`
 - **OAuth Callback:** `https://pocketcursor-cockpit.roviesegubre.workers.dev/callback`
 - **Webhook URL:** `https://pocketcursor-cockpit.roviesegubre.workers.dev/webhooks/github`
-- **MCP Endpoint:** `https://pocketcursor-cockpit.roviesegubre.workers.dev/mcp` (optional; Android MCP client such as Kelivo is not required when using Gemini Task)
 - **GitHub App:** `pocketcursor-roviesegubre` (App ID `6321488`, Client ID `Iv23lilSF9kQLKAui6WB`, installed on all repositories)
 - **GCP Project:** `pocketcursor-gcp` (`pocketcursor@pocketcursor-gcp.iam.gserviceaccount.com`, `Editor` role; Guarded Mode ONLY; IAM & Billing permanently blocked)
-- **Secrets verified (`wrangler secret list` — 8 encrypted):**
-  - `COOKIE_ENCRYPTION_KEY`
-  - `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`
-  - `GCP_PROJECT_ID`, `GCP_CLIENT_EMAIL`, `GCP_PRIVATE_KEY`
-- **KV / D1 IDs:** Committed in `wrangler.jsonc`; `migrations/0001_init.sql` applied remotely to both `pocketcursor` and `pocketcursor-preview`.
-
-## Verified Live Checks
-- `oxlint --type-aware --type-check`: 0 warnings, 0 errors (27 files)
-- `vitest run`: 7 test files, 26/26 tests passed
-- `GET /health` → HTTP 200 (`status: "ok"`)
-- `GET /` → HTTP 200 (PWA HTML)
-- `GET /.well-known/oauth-protected-resource` & `/.well-known/oauth-authorization-server` → HTTP 200
-- `POST /mcp` & `GET /api/settings/mode` (unauthenticated) → HTTP 401
+- **D1 Migrations Applied Remotely (`pocketcursor`):** `0001_init.sql` and `0002_agent_bus.sql` (`agent_directory`, `agent_tasks`, `agent_messages` verified live).
+- **Worker Bindings Live:** `LIVE_HUB`, `OAUTH_KV`, `COCKPIT_DB`, `AI` (Workers AI), `ASSETS`.
+- **Gemini Scheduled Actions Active:**
+  - `Check PocketCursor PRs and CI` (daily around 9:00 AM, conditional)
+  - `Wake PocketCursor Agent Bus` (email-triggered on `subject:"[PC-BUS]"`)
+- **Secrets verified (8 encrypted):** `COOKIE_ENCRYPTION_KEY`, `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GCP_PROJECT_ID`, `GCP_CLIENT_EMAIL`, `GCP_PRIVATE_KEY`.
 
 ## Optional Follow-Ups
-1. Add `GITHUB_WEBHOOK_SECRET` (matching the GitHub App webhook secret) and optional `NTFY_TOPIC` via `wrangler secret put` to enable live webhook ingestion and push alerts.
-2. Wrap `env.OAUTH_PROVIDER.parseAuthRequest(request)` in `apps/worker/src/auth.ts` in a `try/catch` so bare `GET /authorize` requests without query parameters return HTTP 400 instead of HTTP 500 (`error code: 1101`).
-3. If the user connects an Android MCP client (e.g., Kelivo) later, complete OAuth sign-in against `/mcp` and verify live token minting before running `gh auth logout`.
+1. Deploy `scripts/gas-bus-doorbell/Code.gs` via Apps Script (or `roviesegubre/gas-bridge`) and set `BUS_WAKE_WEBHOOK_URL` + `BUS_WAKE_WEBHOOK_SECRET` on `pocketcursor-cockpit` to activate automatic email-triggered wake-ups.
+2. Delete the 3 uploaded key files (`pocketcursor-gcp-2509834f8b1b.json` and both `.pem` copies) from Google Drive and empty Drive Trash.
+3. Add `GITHUB_WEBHOOK_SECRET` and optional `NTFY_TOPIC` via `wrangler secret put` to enable live webhook ingestion and push alerts.
+4. Wrap `env.OAUTH_PROVIDER.parseAuthRequest(request)` in `apps/worker/src/auth.ts` in a `try/catch` so bare `GET /authorize` requests return HTTP 400 instead of HTTP 500.
