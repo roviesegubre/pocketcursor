@@ -21,10 +21,10 @@
 - **D1 Migrations Applied Remotely (`pocketcursor`):** `0001_init.sql` and `0002_agent_bus.sql` (`agent_directory`, `agent_tasks`, `agent_messages` verified live).
 - **Worker Bindings Live:** `LIVE_HUB`, `OAUTH_KV`, `COCKPIT_DB`, `AI` (Workers AI), `ASSETS`.
 - **Apps Script Gmail Doorbell Live (`roviesegubre/gas-bridge`):** `projects/pocketcursor-bus-doorbell/` deployed via `gas-deploy.yml` (uses `Session.getEffectiveUser().getEmail()` + `MailApp.sendEmail`); verified end-to-end with live `[PC-BUS]` wake email delivery and `swarm_scout` Workers AI execution.
-- **Registered Agent Directory:** `pocketcursor-architect` (`wake_mode: email`, `[PC-BUS] to:pocketcursor-architect`).
+- **Registered Agent Directory:** `pocketcursor-architect` (`[PC-BUS] to:pocketcursor-architect`) and `inkdrop-builder` (`[PC-BUS] to:inkdrop-builder`).
 - **Gemini Scheduled Actions Active:**
   - `Check PocketCursor PRs and CI` (daily around 9:00 AM, conditional)
-  - `Wake PocketCursor Agent Bus` (email-triggered on `subject:"[PC-BUS]"`)
+  - `Wake PocketCursor Agent Bus` (email-triggered strictly on `subject:"[PC-BUS] to:pocketcursor-architect"` — only claims tasks for `pocketcursor-architect`; other roles should create their own dedicated `subject:"[PC-BUS] to:<role>"` listener in their own chat)
 - **Secrets verified (8 encrypted):** `COOKIE_ENCRYPTION_KEY`, `GITHUB_APP_ID`, `GITHUB_APP_CLIENT_ID`, `GITHUB_APP_CLIENT_SECRET`, `GITHUB_APP_PRIVATE_KEY`, `GCP_PROJECT_ID`, `GCP_CLIENT_EMAIL`, `GCP_PRIVATE_KEY`.
 
 ## Optional Follow-Ups
