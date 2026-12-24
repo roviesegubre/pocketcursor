@@ -1,4 +1,13 @@
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
+import {
+  AgentBusError,
+  getAgentBusOverview,
+  maybeSendBusWakePing,
+  postAgentMessage,
+  registerAgent,
+  requireBusDb,
+  type WakeMode,
+} from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode, type AgentMode } from "./agent-mode";
 import { createDefaultHandler } from "./auth";
 import type { AuthProps, Env } from "./env";
@@ -95,6 +104,73 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
         policy,
       );
       return Response.json(result);
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/bus/overview") {
+      if (!env.COCKPIT_DB) {
+        return Response.json({ agents: [], tasks: [], messages: [], note: "COCKPIT_DB not configured" });
+      }
+      const overview = await getAgentBusOverview(env.COCKPIT_DB);
+      return Response.json(overview);
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/bus/register") {
+      try {
+        const db = requireBusDb(env);
+        const body = (await request.json()) as {
+          address?: string;
+          description?: string;
+          wakeMode?: WakeMode;
+        };
+        const entry = await registerAgent(db, {
+          address: body.address ?? "",
+          description: body.description ?? "",
+          wakeMode: body.wakeMode,
+        });
+        return Response.json(entry);
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Failed to register agent" }, { status: 500 });
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/bus/messages") {
+      try {
+        const db = requireBusDb(env);
+        const body = (await request.json()) as {
+          fromAddress?: string;
+          toAddress?: string;
+          threadId?: string;
+          title?: string;
+          body?: string;
+          maxHops?: number;
+        };
+        const posted = await postAgentMessage(db, {
+          fromAddress: body.fromAddress ?? "human",
+          toAddress: body.toAddress ?? "",
+          threadId: body.threadId,
+          title: body.title,
+          body: body.body ?? "",
+          maxHops: body.maxHops,
+        });
+        const wake = await maybeSendBusWakePing(env, posted);
+        if (env.LIVE_HUB) {
+          const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName("global"));
+          await stub.fetch("https://live-hub.internal/broadcast", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ type: "agent_bus", ...posted }),
+          });
+        }
+        return Response.json({ ...posted, wake });
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Failed to post agent message" }, { status: 500 });
+      }
     }
 
     if (request.method === "GET" && url.pathname === "/api/events") {

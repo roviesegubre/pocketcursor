@@ -2,7 +2,35 @@ import { useEffect, useMemo, useState } from "preact/hooks";
 import { DiffView } from "./DiffView";
 import { parseConflicts, resolveConflicts, type ConflictChoice } from "./conflicts";
 
-type TabId = "diff" | "conflicts" | "preview" | "agent";
+type TabId = "diff" | "conflicts" | "preview" | "agent" | "team";
+
+interface BusAgent {
+  address: string;
+  description: string;
+  wake_mode: string;
+  trigger_tag: string;
+}
+
+interface BusTask {
+  id: string;
+  thread_id: string;
+  from_address: string;
+  to_address: string;
+  title: string;
+  status: string;
+  hop_count: number;
+  max_hops: number;
+  result_summary: string | null;
+}
+
+interface BusMessage {
+  id: number;
+  thread_id: string;
+  from_address: string;
+  to_address: string;
+  body: string;
+  hop_count: number;
+}
 type AgentMode = "guarded" | "full";
 
 const MODE_STORAGE_KEY = "pocketcursor:agent_mode";
@@ -45,6 +73,12 @@ export function App() {
   const [repo, setRepo] = useState("roviesegubre/pocketcursor");
   const [taskSpec, setTaskSpec] = useState("");
   const [copied, setCopied] = useState(false);
+  const [busAgents, setBusAgents] = useState<BusAgent[]>([]);
+  const [busTasks, setBusTasks] = useState<BusTask[]>([]);
+  const [busMessages, setBusMessages] = useState<BusMessage[]>([]);
+  const [busStatus, setBusStatus] = useState<string>("");
+  const [busTo, setBusTo] = useState("reviewer");
+  const [busBody, setBusBody] = useState("");
 
   useEffect(() => {
     void (async () => {
@@ -116,6 +150,60 @@ export function App() {
     await navigator.clipboard.writeText(generatedPrompt);
     setCopied(true);
     setTimeout(() => setCopied(false), 1800);
+  }
+
+  async function refreshBus() {
+    setBusStatus("Loading...");
+    try {
+      const res = await fetch("/api/bus/overview");
+      if (!res.ok) {
+        setBusStatus("Sign in via OAuth to view live Agent Bus data.");
+        return;
+      }
+      const data = (await res.json()) as {
+        agents?: BusAgent[];
+        tasks?: BusTask[];
+        messages?: BusMessage[];
+      };
+      setBusAgents(data.agents ?? []);
+      setBusTasks(data.tasks ?? []);
+      setBusMessages(data.messages ?? []);
+      setBusStatus("");
+    } catch {
+      setBusStatus("Unable to reach /api/bus/overview.");
+    }
+  }
+
+  useEffect(() => {
+    if (tab === "team") {
+      void refreshBus();
+    }
+  }, [tab]);
+
+  async function sendBusMessage() {
+    if (!busTo.trim() || !busBody.trim()) return;
+    setBusStatus("Sending...");
+    try {
+      const res = await fetch("/api/bus/messages", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fromAddress: "human",
+          toAddress: busTo.trim(),
+          body: busBody.trim(),
+        }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setBusStatus(err.error ?? "Failed to send (OAuth required).");
+        return;
+      }
+      setBusBody("");
+      setBusStatus("Queued on Agent Bus.");
+      await refreshBus();
+    } catch {
+      setBusStatus("Failed to reach Worker.");
+    }
   }
 
   return (
@@ -269,6 +357,96 @@ export function App() {
             </section>
           </>
         )}
+        {tab === "team" && (
+          <>
+            <section class="card">
+              <div class="bus-item-header">
+                <h2 style={{ margin: 0 }}>Agent Bus &amp; Swarm Queue</h2>
+                <button type="button" onClick={() => void refreshBus()}>Refresh</button>
+              </div>
+              <p class="muted">
+                Shared D1 directory, task queue, and mailbox across your Gemini chats and Workers AI scout.
+              </p>
+              {busStatus && <p class="muted">{busStatus}</p>}
+              <input
+                type="text"
+                placeholder="To address (e.g. reviewer, planner)"
+                value={busTo}
+                onInput={(e) => setBusTo((e.currentTarget as HTMLInputElement).value)}
+                aria-label="Target agent address"
+              />
+              <div style={{ height: "8px" }} />
+              <textarea
+                placeholder="Drop a task or handoff message onto the Agent Bus..."
+                value={busBody}
+                onInput={(e) => setBusBody((e.currentTarget as HTMLTextAreaElement).value)}
+                aria-label="Agent Bus message"
+              />
+              <div class="btn-row">
+                <button type="button" class="primary" onClick={() => void sendBusMessage()}>
+                  Post to Bus
+                </button>
+              </div>
+            </section>
+
+            <section class="card">
+              <h2>Registered Roles ({busAgents.length})</h2>
+              {busAgents.length === 0 ? (
+                <p class="muted">No roles registered yet. Use agent_register from Gemini to add roles.</p>
+              ) : (
+                busAgents.map((a) => (
+                  <div class="bus-item" key={a.address}>
+                    <div class="bus-item-header">
+                      <strong>@{a.address}</strong>
+                      <span class="pill">{a.wake_mode}</span>
+                    </div>
+                    <div class="muted">{a.description}</div>
+                    <div class="muted" style={{ fontSize: "12px", marginTop: "4px" }}>
+                      Tag: {a.trigger_tag}
+                    </div>
+                  </div>
+                ))
+              )}
+            </section>
+
+            <section class="card">
+              <h2>Recent Tasks ({busTasks.length})</h2>
+              {busTasks.length === 0 ? (
+                <p class="muted">No tasks on the queue yet.</p>
+              ) : (
+                busTasks.map((t) => (
+                  <div class="bus-item" key={t.id}>
+                    <div class="bus-item-header">
+                      <strong>{t.title}</strong>
+                      <span class={`pill ${t.status}`}>{t.status}</span>
+                    </div>
+                    <div class="muted" style={{ fontSize: "12px" }}>
+                      @{t.from_address} → @{t.to_address} · thread {t.thread_id} · hop {t.hop_count}/{t.max_hops}
+                    </div>
+                    {t.result_summary && (
+                      <div class="muted" style={{ marginTop: "4px" }}>{t.result_summary}</div>
+                    )}
+                  </div>
+                ))
+              )}
+            </section>
+
+            {busMessages.length > 0 && (
+              <section class="card">
+                <h2>Recent Mailbox Messages ({busMessages.length})</h2>
+                {busMessages.slice(0, 10).map((m) => (
+                  <div class="bus-item" key={m.id}>
+                    <div class="bus-item-header">
+                      <strong>@{m.from_address} → @{m.to_address}</strong>
+                      <span class="pill">hop {m.hop_count}</span>
+                    </div>
+                    <div class="muted">{m.body}</div>
+                  </div>
+                ))}
+              </section>
+            )}
+          </>
+        )}
       </main>
 
       <nav class="tabbar" aria-label="Primary navigation">
@@ -276,6 +454,7 @@ export function App() {
         <button class={tab === "conflicts" ? "current" : ""} onClick={() => setTab("conflicts")}>Conflicts</button>
         <button class={tab === "preview" ? "current" : ""} onClick={() => setTab("preview")}>Preview</button>
         <button class={tab === "agent" ? "current" : ""} onClick={() => setTab("agent")}>Agent</button>
+        <button class={tab === "team" ? "current" : ""} onClick={() => setTab("team")}>Team</button>
       </nav>
     </div>
   );
