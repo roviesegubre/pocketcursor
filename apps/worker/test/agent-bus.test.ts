@@ -7,6 +7,7 @@ import {
   completeAgentTask,
   listAgentDirectory,
   normalizeAddress,
+  maybeSendBusWakePing,
   postAgentMessage,
   readAgentThread,
   registerAgent,
@@ -314,5 +315,52 @@ describe("Agent Bus address & hop guardrails", () => {
     const unblockedClaim = await claimAgentTask(db, { claimedBy: "reviewer" });
     expect(unblockedClaim.claimed).toBe(true);
     expect(unblockedClaim.task?.id).toBe(second.taskId);
+  });
+
+  it("treats Apps Script JSON { ok: false } and HTML responses as failed wake pings", async () => {
+    const posted = {
+      threadId: "thread-1",
+      taskId: "task-1",
+      fromAddress: "architect",
+      toAddress: "coder",
+      hopCount: 1,
+      maxHops: 3,
+      hopLimitReached: false,
+      shouldWake: true,
+      triggerTag: "[PC-BUS] to:coder",
+      taskStatus: "pending" as const,
+    };
+    const env = {
+      BUS_WAKE_WEBHOOK_URL: "https://script.google.com/macros/s/test/exec",
+      BUS_WAKE_WEBHOOK_SECRET: "shared-secret",
+    } as never;
+
+    const unauth = await maybeSendBusWakePing(env, posted, async () =>
+      new Response(JSON.stringify({ ok: false, error: "unauthorized" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    expect(unauth).toEqual({ sent: false, status: 200, reason: "unauthorized" });
+
+    const html = await maybeSendBusWakePing(env, posted, async () =>
+      new Response("<html>Sign in</html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      }),
+    );
+    expect(html).toEqual({
+      sent: false,
+      status: 200,
+      reason: "webhook_returned_html_check_webapp_access",
+    });
+
+    const ok = await maybeSendBusWakePing(env, posted, async () =>
+      new Response(JSON.stringify({ ok: true, subject: "[PC-BUS] to:coder thread:thread-1 hop:1" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      }),
+    );
+    expect(ok).toEqual({ sent: true, status: 200 });
   });
 });
