@@ -27,6 +27,7 @@
 - Never commit `.env*` (except `.env.example`), `*.pem`, `*.key`, `credentials.json`, or any secret values.
 - Never put secrets into `wrangler.jsonc` or Cloudflare Dashboard plain-text **Variables** — always use `wrangler secret put` (stdin pipe) or Dashboard **Type: Secret**.
 - Always wrap default `fetch` parameters as `(...args) => globalThis.fetch(...args)` in Worker modules to avoid Cloudflare Workers `Illegal invocation` errors.
+- Use `pnpm exec wrangler deploy --keep-vars` if Dashboard-only variables exist, and keep all webhook URLs/secrets as Cloudflare **Type: Secret**.
 - Never relax the Guarded-Mode-only gate, IAM/Billing blocks in `gcp.ts`, or read-only / hop-limit guardrails in `scout.ts` and `agent-bus.ts`.
 - All MCP tool outputs must use plain `{ type: "text", text }` blocks (never `EmbeddedResource`).
 - Keep existing `gh` CLI authentication active until the user explicitly asks to log out.
