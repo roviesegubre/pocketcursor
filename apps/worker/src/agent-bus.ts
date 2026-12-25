@@ -152,6 +152,27 @@ export interface PostMessageResult {
   taskStatus: AgentTaskStatus | null;
 }
 
+export interface AgentMessageContext {
+  repo?: string;
+  branch?: string;
+  prNumber?: number;
+  commitSha?: string;
+}
+
+export function formatBodyWithContext(body: string, context?: AgentMessageContext): string {
+  const trimmed = body.trim();
+  if (!context) return trimmed;
+  const parts: string[] = [];
+  if (context.repo?.trim()) parts.push(`repo=${context.repo.trim()}`);
+  if (context.branch?.trim()) parts.push(`branch=${context.branch.trim()}`);
+  if (typeof context.prNumber === "number" && Number.isInteger(context.prNumber) && context.prNumber > 0) {
+    parts.push(`pr=#${context.prNumber}`);
+  }
+  if (context.commitSha?.trim()) parts.push(`commit=${context.commitSha.trim()}`);
+  if (parts.length === 0) return trimmed;
+  return `[Context: ${parts.join(" | ")}]\n\n${trimmed}`;
+}
+
 export async function postAgentMessage(
   db: D1Database,
   input: {
@@ -163,14 +184,25 @@ export async function postAgentMessage(
     maxHops?: number;
     dependsOn?: string;
     createTask?: boolean;
+    wake?: boolean;
+    repo?: string;
+    branch?: string;
+    prNumber?: number;
+    commitSha?: string;
   },
 ): Promise<PostMessageResult> {
   const fromAddress = normalizeAddress(input.fromAddress);
   const toAddress = normalizeAddress(input.toAddress);
-  const body = input.body.trim();
-  if (!body) {
+  const rawBody = input.body.trim();
+  if (!rawBody) {
     throw new AgentBusError("Message body is required.", 400);
   }
+  const body = formatBodyWithContext(rawBody, {
+    repo: input.repo,
+    branch: input.branch,
+    prNumber: input.prNumber,
+    commitSha: input.commitSha,
+  });
 
   const threadId = input.threadId?.trim() || `thread-${crypto.randomUUID().slice(0, 8)}`;
   const maxHops = clampMaxHops(input.maxHops);
@@ -200,7 +232,7 @@ export async function postAgentMessage(
       taskStatus = "pending";
     }
 
-    const title = (input.title?.trim() || body.slice(0, 80)).trim();
+    const title = (input.title?.trim() || rawBody.slice(0, 80)).trim();
     await db
       .prepare(
         `INSERT INTO agent_tasks (
@@ -231,7 +263,8 @@ export async function postAgentMessage(
     .run();
 
   const triggerTag = buildTriggerTag(toAddress);
-  const shouldWake = !hopLimitReached && taskStatus !== "blocked";
+  const requestedWake = input.wake ?? createTask;
+  const shouldWake = requestedWake && !hopLimitReached && taskStatus !== "blocked";
 
   return {
     threadId,
@@ -259,6 +292,17 @@ export async function claimAgentTask(
 
   let candidate: AgentTaskRow | null = null;
 
+  if (input.toAddress?.trim()) {
+    const requestedTarget = normalizeAddress(input.toAddress);
+    if (requestedTarget !== claimedBy) {
+      return {
+        claimed: false,
+        task: null,
+        reason: `Role '${claimedBy}' cannot claim tasks addressed to '${requestedTarget}'.`,
+      };
+    }
+  }
+
   if (input.taskId?.trim()) {
     candidate = await db
       .prepare("SELECT * FROM agent_tasks WHERE id = ?")
@@ -266,6 +310,13 @@ export async function claimAgentTask(
       .first<AgentTaskRow>();
     if (!candidate) {
       return { claimed: false, task: null, reason: `Task '${input.taskId}' not found.` };
+    }
+    if (candidate.to_address !== claimedBy) {
+      return {
+        claimed: false,
+        task: candidate,
+        reason: `Task '${candidate.id}' is addressed to '${candidate.to_address}', not '${claimedBy}'.`,
+      };
     }
     if (candidate.status !== "pending" && candidate.status !== "blocked") {
       return {
@@ -275,7 +326,7 @@ export async function claimAgentTask(
       };
     }
   } else {
-    const target = normalizeAddress(input.toAddress ?? claimedBy);
+    const target = claimedBy;
     const rows = await db
       .prepare(
         `SELECT * FROM agent_tasks
@@ -327,9 +378,9 @@ export async function claimAgentTask(
     .prepare(
       `UPDATE agent_tasks
        SET status = 'in_progress', claimed_by = ?, updated_at = datetime('now')
-       WHERE id = ? AND status IN ('pending', 'blocked')`,
+       WHERE id = ? AND to_address = ? AND status IN ('pending', 'blocked')`,
     )
-    .bind(claimedBy, candidate.id)
+    .bind(claimedBy, candidate.id, claimedBy)
     .run();
 
   if ((update.meta?.changes ?? 0) === 0) {
@@ -419,7 +470,12 @@ export async function maybeSendBusWakePing(
   fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
 ): Promise<{ sent: boolean; status?: number; reason?: string }> {
   if (!posted.shouldWake) {
-    return { sent: false, reason: posted.hopLimitReached ? "hop_limit_reached" : "blocked" };
+    const reason = posted.hopLimitReached
+      ? "hop_limit_reached"
+      : posted.taskStatus === "blocked"
+        ? "blocked"
+        : "wake_disabled";
+    return { sent: false, reason };
   }
   const webhookUrl = env.BUS_WAKE_WEBHOOK_URL?.trim();
   if (!webhookUrl) {
