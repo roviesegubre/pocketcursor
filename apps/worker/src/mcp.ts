@@ -10,10 +10,12 @@ import {
   listAgentDirectory,
   listAgentGroups,
   maybeSendBusWakePing,
+  pinGroupArtifact,
   postAgentMessage,
   readAgentThread,
   registerAgent,
   requireBusDb,
+  reviewAgentTask,
   updateAgentGroup,
 } from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode } from "./agent-mode";
@@ -337,16 +339,17 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_post_message",
-    "Post a message (and optional pending/blocked task) to another agent address in D1 with hop-limit guardrails (default max 3, hard cap 5). Wake ping defaults to createTask (set wake=false to stay silent or wake=true to force a wake ping on informational replies).",
+    "Post a message (and optional pending/blocked task) to another agent address in D1 with hop-limit guardrails (1:1 default 3 / max 5; group threads default 10 / max 25, with 80% soft warning). Wake ping defaults to createTask (set wake=false to stay silent or wake=true to force a wake ping on informational replies).",
     {
       fromAddress: z.string().min(2).max(40),
       toAddress: z.string().min(2).max(40),
       body: z.string().min(1),
       threadId: z.string().optional(),
       title: z.string().optional(),
-      maxHops: z.number().int().min(1).max(5).optional(),
+      maxHops: z.number().int().min(1).max(25).optional(),
       dependsOn: z.string().optional(),
       createTask: z.boolean().default(true),
+      requiresReview: z.boolean().optional(),
       wake: z.boolean().optional(),
       repo: z.string().min(1).optional(),
       branch: z.string().min(1).optional(),
@@ -378,7 +381,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_complete_task",
-    "Mark a claimed Agent Bus task as 'done' or 'needs_human' with a concise result summary.",
+    "Mark a claimed Agent Bus task as 'done' (or 'pending_review' if review-gated) or 'needs_human' with a concise result summary. Automatically unblocks and wakes any dependent child tasks once 'done'.",
     {
       taskId: z.string().min(1),
       resultSummary: z.string().min(1),
@@ -386,7 +389,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
     },
     async ({ taskId, resultSummary, status }) => {
       const db = requireBusDb(env);
-      const updated = await completeAgentTask(db, { taskId, resultSummary, status });
+      const updated = await completeAgentTask(db, { taskId, resultSummary, status }, env);
       return toPlainTextResult(JSON.stringify(updated, null, 2));
     },
   );
@@ -423,7 +426,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
           ]),
         )
         .min(1),
-      maxHops: z.number().int().min(1).max(10).optional(),
+      maxHops: z.number().int().min(1).max(25).optional(),
     },
     async (args) => {
       const db = requireBusDb(env);
@@ -468,6 +471,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       groupId: z.string().min(2).max(48),
       goal: z.string().min(1).optional(),
       status: z.enum(["active", "paused", "completed", "archived"]).optional(),
+      maxHops: z.number().int().min(1).max(25).optional(),
       addMembers: z
         .array(
           z.union([
@@ -490,7 +494,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_group_broadcast",
-    "Fan out a shared goal update or role-locked tasks to all (or selected) members of an Agent Bus group on its unified thread.",
+    "Fan out a shared goal update or role-locked tasks to all (or selected) members of an Agent Bus group on its unified thread. Uses wave-level hop counting (1 hop per broadcast wave regardless of recipient count) with an 80% hop budget warning.",
     {
       groupId: z.string().min(2).max(48),
       fromAddress: z.string().min(2).max(40),
@@ -498,6 +502,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       title: z.string().optional(),
       targetAddresses: z.array(z.string().min(2).max(40)).optional(),
       createTasks: z.boolean().default(true),
+      requiresReview: z.boolean().optional(),
       wake: z.boolean().optional(),
       dependsOn: z.string().optional(),
       repo: z.string().min(1).optional(),
@@ -508,6 +513,42 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
     async (args) => {
       const db = requireBusDb(env);
       const result = await broadcastToAgentGroup(db, env, args);
+      return toPlainTextResult(JSON.stringify(result, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_pin_artifact",
+    "Pin or update a shared artifact (PR, branch, commit, spec, doc, URL, or note) in a group's Shared Artifact Registry so all members see the latest source of truth in agent_get_group.",
+    {
+      groupId: z.string().min(2).max(48),
+      key: z.string().min(2).max(64),
+      kind: z.enum(["pr", "branch", "commit", "spec", "doc", "url", "note"]).optional(),
+      title: z.string().min(1),
+      uri: z.string().min(1),
+      summary: z.string().optional(),
+      pinnedBy: z.string().min(2).max(40),
+    },
+    async (args) => {
+      const db = requireBusDb(env);
+      const artifact = await pinGroupArtifact(db, args);
+      return toPlainTextResult(JSON.stringify(artifact, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_review_task",
+    "Approve or request changes on a 'pending_review' Agent Bus task. Role-gated so only a group 'lead', 'reviewer', or 'human' (and never the assignee itself) can sign off. Approving marks the task 'done' and auto-wakes dependent child tasks.",
+    {
+      taskId: z.string().min(1),
+      reviewerAddress: z.string().min(2).max(40),
+      decision: z.enum(["approve", "request_changes"]),
+      notes: z.string().min(1),
+      wake: z.boolean().optional(),
+    },
+    async (args) => {
+      const db = requireBusDb(env);
+      const result = await reviewAgentTask(db, args, env);
       return toPlainTextResult(JSON.stringify(result, null, 2));
     },
   );
