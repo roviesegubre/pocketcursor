@@ -69,11 +69,11 @@ export function buildTriggerTag(address: string): string {
   return `[PC-BUS] to:${normalizeAddress(address)}`;
 }
 
-export function clampMaxHops(requested?: number): number {
+export function clampMaxHops(requested?: number, hardCap = HARD_MAX_HOPS): number {
   if (requested === undefined || Number.isNaN(requested)) {
     return DEFAULT_MAX_HOPS;
   }
-  return Math.max(1, Math.min(HARD_MAX_HOPS, Math.floor(requested)));
+  return Math.max(1, Math.min(hardCap, Math.floor(requested)));
 }
 
 export function requireBusDb(env: Env): D1Database {
@@ -205,7 +205,7 @@ export async function postAgentMessage(
   });
 
   const threadId = input.threadId?.trim() || `thread-${crypto.randomUUID().slice(0, 8)}`;
-  const maxHops = clampMaxHops(input.maxHops);
+  const maxHops = clampMaxHops(input.maxHops, threadId.startsWith("group-") ? GROUP_HARD_MAX_HOPS : HARD_MAX_HOPS);
 
   const prev = await db
     .prepare("SELECT MAX(hop_count) AS max_hop FROM agent_messages WHERE thread_id = ?")
@@ -569,5 +569,395 @@ export async function getAgentBusOverview(
     agents: agentsRes.results,
     tasks: tasksRes.results,
     messages: messagesRes.results,
+  };
+}
+
+export type AgentGroupStatus = "active" | "paused" | "completed" | "archived";
+export type GroupMemberRole = "lead" | "member" | "reviewer";
+
+export const GROUP_DEFAULT_MAX_HOPS = 5;
+export const GROUP_HARD_MAX_HOPS = 10;
+
+const GROUP_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
+
+export interface AgentGroupRow {
+  id: string;
+  name: string;
+  goal: string;
+  coordinator_address: string;
+  thread_id: string;
+  status: AgentGroupStatus;
+  max_hops: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface AgentGroupMemberRow {
+  group_id: string;
+  agent_address: string;
+  role_in_group: GroupMemberRole;
+  added_at: string;
+}
+
+export interface AgentGroupSummary extends AgentGroupRow {
+  members: AgentGroupMemberRow[];
+  taskCounts: Record<AgentTaskStatus, number>;
+}
+
+export interface AgentGroupDetails extends AgentGroupSummary {
+  tasks: AgentTaskRow[];
+  messages: AgentMessageRow[];
+}
+
+export function normalizeGroupId(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+  if (!GROUP_ID_RE.test(cleaned)) {
+    throw new AgentBusError(
+      `Invalid group ID '${raw}'. Use 2-48 lowercase letters, digits, hyphens, or underscores.`,
+      400,
+    );
+  }
+  return cleaned;
+}
+
+export function clampGroupMaxHops(requested?: number): number {
+  if (requested === undefined || Number.isNaN(requested)) {
+    return GROUP_DEFAULT_MAX_HOPS;
+  }
+  return Math.max(1, Math.min(GROUP_HARD_MAX_HOPS, Math.floor(requested)));
+}
+
+function emptyTaskCounts(): Record<AgentTaskStatus, number> {
+  return {
+    pending: 0,
+    in_progress: 0,
+    blocked: 0,
+    done: 0,
+    needs_human: 0,
+  };
+}
+
+export async function createAgentGroup(
+  db: D1Database,
+  input: {
+    id?: string;
+    name: string;
+    goal: string;
+    coordinatorAddress: string;
+    members: Array<string | { address: string; roleInGroup?: GroupMemberRole }>;
+    maxHops?: number;
+  },
+): Promise<AgentGroupSummary> {
+  const name = input.name.trim();
+  const goal = input.goal.trim();
+  if (!name) throw new AgentBusError("Group name is required.", 400);
+  if (!goal) throw new AgentBusError("Group goal is required.", 400);
+
+  const coordinator = normalizeAddress(input.coordinatorAddress);
+  const groupId = input.id?.trim()
+    ? normalizeGroupId(input.id)
+    : `group-${crypto.randomUUID().slice(0, 8)}`;
+  const threadId = groupId.startsWith("group-") ? groupId : `group-${groupId}`;
+  const maxHops = clampGroupMaxHops(input.maxHops);
+
+  const memberMap = new Map<string, GroupMemberRole>();
+  memberMap.set(coordinator, "lead");
+  for (const item of input.members ?? []) {
+    if (typeof item === "string") {
+      const addr = normalizeAddress(item);
+      if (!memberMap.has(addr)) memberMap.set(addr, "member");
+    } else {
+      const addr = normalizeAddress(item.address);
+      const role: GroupMemberRole = item.roleInGroup ?? (addr === coordinator ? "lead" : "member");
+      memberMap.set(addr, role);
+    }
+  }
+
+  if (memberMap.size < 2) {
+    throw new AgentBusError(
+      "An agent group needs at least 2 distinct member addresses (coordinator + at least 1 peer agent).",
+      400,
+    );
+  }
+
+  await db
+    .prepare(
+      `INSERT INTO agent_groups (id, name, goal, coordinator_address, thread_id, status, max_hops)
+       VALUES (?, ?, ?, ?, ?, 'active', ?)`,
+    )
+    .bind(groupId, name, goal, coordinator, threadId, maxHops)
+    .run();
+
+  for (const [addr, role] of memberMap.entries()) {
+    await db
+      .prepare(
+        `INSERT INTO agent_group_members (group_id, agent_address, role_in_group)
+         VALUES (?, ?, ?)
+         ON CONFLICT(group_id, agent_address) DO UPDATE SET role_in_group = excluded.role_in_group`,
+      )
+      .bind(groupId, addr, role)
+      .run();
+  }
+
+  const created = await getAgentGroup(db, groupId);
+  if (!created) {
+    throw new AgentBusError(`Group '${groupId}' could not be loaded after creation.`, 500);
+  }
+  return {
+    id: created.id,
+    name: created.name,
+    goal: created.goal,
+    coordinator_address: created.coordinator_address,
+    thread_id: created.thread_id,
+    status: created.status,
+    max_hops: created.max_hops,
+    created_at: created.created_at,
+    updated_at: created.updated_at,
+    members: created.members,
+    taskCounts: created.taskCounts,
+  };
+}
+
+export async function listAgentGroups(
+  db: D1Database,
+  status?: AgentGroupStatus,
+): Promise<AgentGroupSummary[]> {
+  const groupsRes = status
+    ? await db
+        .prepare("SELECT * FROM agent_groups WHERE status = ? ORDER BY updated_at DESC LIMIT 30")
+        .bind(status)
+        .all<AgentGroupRow>()
+    : await db
+        .prepare("SELECT * FROM agent_groups ORDER BY updated_at DESC LIMIT 30")
+        .all<AgentGroupRow>();
+
+  const summaries: AgentGroupSummary[] = [];
+  for (const group of groupsRes.results) {
+    const [membersRes, tasksRes] = await Promise.all([
+      db
+        .prepare(
+          "SELECT group_id, agent_address, role_in_group, added_at FROM agent_group_members WHERE group_id = ? ORDER BY agent_address ASC",
+        )
+        .bind(group.id)
+        .all<AgentGroupMemberRow>(),
+      db
+        .prepare("SELECT status FROM agent_tasks WHERE thread_id = ?")
+        .bind(group.thread_id)
+        .all<{ status: AgentTaskStatus }>(),
+    ]);
+    const taskCounts = emptyTaskCounts();
+    for (const row of tasksRes.results) {
+      if (row.status in taskCounts) taskCounts[row.status] += 1;
+    }
+    summaries.push({
+      ...group,
+      members: membersRes.results,
+      taskCounts,
+    });
+  }
+  return summaries;
+}
+
+export async function getAgentGroup(
+  db: D1Database,
+  groupId: string,
+): Promise<AgentGroupDetails | null> {
+  const id = normalizeGroupId(groupId);
+  const group = await db
+    .prepare("SELECT * FROM agent_groups WHERE id = ?")
+    .bind(id)
+    .first<AgentGroupRow>();
+  if (!group) return null;
+
+  const [membersRes, thread] = await Promise.all([
+    db
+      .prepare(
+        "SELECT group_id, agent_address, role_in_group, added_at FROM agent_group_members WHERE group_id = ? ORDER BY agent_address ASC",
+      )
+      .bind(group.id)
+      .all<AgentGroupMemberRow>(),
+    readAgentThread(db, group.thread_id),
+  ]);
+
+  const taskCounts = emptyTaskCounts();
+  for (const t of thread.tasks) {
+    if (t.status in taskCounts) taskCounts[t.status] += 1;
+  }
+
+  return {
+    ...group,
+    members: membersRes.results,
+    taskCounts,
+    tasks: thread.tasks,
+    messages: thread.messages,
+  };
+}
+
+export async function updateAgentGroup(
+  db: D1Database,
+  input: {
+    groupId: string;
+    goal?: string;
+    status?: AgentGroupStatus;
+    addMembers?: Array<string | { address: string; roleInGroup?: GroupMemberRole }>;
+    removeMembers?: string[];
+  },
+): Promise<AgentGroupDetails> {
+  const id = normalizeGroupId(input.groupId);
+  const existing = await db
+    .prepare("SELECT * FROM agent_groups WHERE id = ?")
+    .bind(id)
+    .first<AgentGroupRow>();
+  if (!existing) {
+    throw new AgentBusError(`Group '${id}' not found.`, 404);
+  }
+
+  const nextGoal = input.goal?.trim() || existing.goal;
+  const nextStatus = input.status ?? existing.status;
+
+  await db
+    .prepare(
+      `UPDATE agent_groups
+       SET goal = ?, status = ?, updated_at = datetime('now')
+       WHERE id = ?`,
+    )
+    .bind(nextGoal, nextStatus, id)
+    .run();
+
+  for (const item of input.addMembers ?? []) {
+    const addr = normalizeAddress(typeof item === "string" ? item : item.address);
+    const role: GroupMemberRole =
+      typeof item === "string" ? "member" : (item.roleInGroup ?? "member");
+    await db
+      .prepare(
+        `INSERT INTO agent_group_members (group_id, agent_address, role_in_group)
+         VALUES (?, ?, ?)
+         ON CONFLICT(group_id, agent_address) DO UPDATE SET role_in_group = excluded.role_in_group`,
+      )
+      .bind(id, addr, role)
+      .run();
+  }
+
+  for (const rawAddr of input.removeMembers ?? []) {
+    const addr = normalizeAddress(rawAddr);
+    if (addr === existing.coordinator_address) {
+      throw new AgentBusError("Cannot remove the group coordinator from the group.", 400);
+    }
+    await db
+      .prepare("DELETE FROM agent_group_members WHERE group_id = ? AND agent_address = ?")
+      .bind(id, addr)
+      .run();
+  }
+
+  const updated = await getAgentGroup(db, id);
+  if (!updated) {
+    throw new AgentBusError(`Group '${id}' not found after update.`, 404);
+  }
+  return updated;
+}
+
+export interface GroupBroadcastDelivery {
+  toAddress: string;
+  posted: PostMessageResult;
+  wake: { sent: boolean; status?: number; reason?: string };
+}
+
+export async function broadcastToAgentGroup(
+  db: D1Database,
+  env: Env,
+  input: {
+    groupId: string;
+    fromAddress: string;
+    body: string;
+    title?: string;
+    targetAddresses?: string[];
+    createTasks?: boolean;
+    wake?: boolean;
+    dependsOn?: string;
+    repo?: string;
+    branch?: string;
+    prNumber?: number;
+    commitSha?: string;
+  },
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+): Promise<{
+  groupId: string;
+  threadId: string;
+  goal: string;
+  deliveries: GroupBroadcastDelivery[];
+}> {
+  const group = await getAgentGroup(db, input.groupId);
+  if (!group) {
+    throw new AgentBusError(`Group '${input.groupId}' not found.`, 404);
+  }
+  if (group.status !== "active") {
+    throw new AgentBusError(`Group '${group.id}' is '${group.status}', not 'active'.`, 409);
+  }
+
+  const fromAddress = normalizeAddress(input.fromAddress);
+  const memberSet = new Set(group.members.map((m) => m.agent_address));
+  if (fromAddress !== "human" && !memberSet.has(fromAddress)) {
+    throw new AgentBusError(
+      `Sender '${fromAddress}' is not a member of group '${group.id}'.`,
+      403,
+    );
+  }
+
+  const requestedTargets =
+    input.targetAddresses && input.targetAddresses.length > 0
+      ? input.targetAddresses.map(normalizeAddress)
+      : group.members.map((m) => m.agent_address).filter((addr) => addr !== fromAddress);
+
+  const uniqueTargets = [...new Set(requestedTargets)].filter((addr) => addr !== fromAddress);
+  for (const addr of uniqueTargets) {
+    if (!memberSet.has(addr)) {
+      throw new AgentBusError(`Target '${addr}' is not a member of group '${group.id}'.`, 400);
+    }
+  }
+  if (uniqueTargets.length === 0) {
+    throw new AgentBusError("No valid recipient members to broadcast to.", 400);
+  }
+
+  const createTasks = input.createTasks ?? true;
+  const groupContextBody = `[Group: ${group.name} (${group.id}) | Goal: ${group.goal}]
+
+${input.body.trim()}`;
+  const deliveries: GroupBroadcastDelivery[] = [];
+
+  for (const toAddress of uniqueTargets) {
+    const posted = await postAgentMessage(db, {
+      fromAddress,
+      toAddress,
+      threadId: group.thread_id,
+      title: input.title,
+      body: groupContextBody,
+      maxHops: group.max_hops,
+      dependsOn: input.dependsOn,
+      createTask: createTasks,
+      wake: input.wake,
+      repo: input.repo,
+      branch: input.branch,
+      prNumber: input.prNumber,
+      commitSha: input.commitSha,
+    });
+    const wake = await maybeSendBusWakePing(env, posted, fetchImpl);
+    deliveries.push({ toAddress, posted, wake });
+  }
+
+  await db
+    .prepare("UPDATE agent_groups SET updated_at = datetime('now') WHERE id = ?")
+    .bind(group.id)
+    .run();
+
+  return {
+    groupId: group.id,
+    threadId: group.thread_id,
+    goal: group.goal,
+    deliveries,
   };
 }

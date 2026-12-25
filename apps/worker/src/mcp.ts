@@ -2,14 +2,19 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { createMcpHandler } from "agents/mcp";
 import { z } from "zod";
 import {
+  broadcastToAgentGroup,
   claimAgentTask,
   completeAgentTask,
+  createAgentGroup,
+  getAgentGroup,
   listAgentDirectory,
+  listAgentGroups,
   maybeSendBusWakePing,
   postAgentMessage,
   readAgentThread,
   registerAgent,
   requireBusDb,
+  updateAgentGroup,
 } from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode } from "./agent-mode";
 import { runWorkersAiScout } from "./scout";
@@ -396,6 +401,114 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       const db = requireBusDb(env);
       const thread = await readAgentThread(db, threadId);
       return toPlainTextResult(JSON.stringify(thread, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_create_group",
+    "Create a shared Agent Bus group/mission instance linking 2+ registered agents around one shared goal and unified thread.",
+    {
+      id: z.string().min(2).max(48).optional(),
+      name: z.string().min(1),
+      goal: z.string().min(1),
+      coordinatorAddress: z.string().min(2).max(40),
+      members: z
+        .array(
+          z.union([
+            z.string().min(2).max(40),
+            z.object({
+              address: z.string().min(2).max(40),
+              roleInGroup: z.enum(["lead", "member", "reviewer"]).optional(),
+            }),
+          ]),
+        )
+        .min(1),
+      maxHops: z.number().int().min(1).max(10).optional(),
+    },
+    async (args) => {
+      const db = requireBusDb(env);
+      const group = await createAgentGroup(db, args);
+      return toPlainTextResult(JSON.stringify(group, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_list_groups",
+    "List Agent Bus groups/missions with their shared goals, members, shared thread IDs, and task progress counts.",
+    {
+      status: z.enum(["active", "paused", "completed", "archived"]).optional(),
+    },
+    async ({ status }) => {
+      const db = requireBusDb(env);
+      const groups = await listAgentGroups(db, status);
+      return toPlainTextResult(JSON.stringify({ groups }, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_get_group",
+    "Inspect a single Agent Bus group/mission including its shared goal, members, and full shared thread of tasks and messages.",
+    {
+      groupId: z.string().min(2).max(48),
+    },
+    async ({ groupId }) => {
+      const db = requireBusDb(env);
+      const group = await getAgentGroup(db, groupId);
+      if (!group) {
+        return toPlainTextResult(JSON.stringify({ found: false, groupId }, null, 2));
+      }
+      return toPlainTextResult(JSON.stringify(group, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_update_group",
+    "Update an Agent Bus group's goal, status (active/paused/completed/archived), or add/remove agent members.",
+    {
+      groupId: z.string().min(2).max(48),
+      goal: z.string().min(1).optional(),
+      status: z.enum(["active", "paused", "completed", "archived"]).optional(),
+      addMembers: z
+        .array(
+          z.union([
+            z.string().min(2).max(40),
+            z.object({
+              address: z.string().min(2).max(40),
+              roleInGroup: z.enum(["lead", "member", "reviewer"]).optional(),
+            }),
+          ]),
+        )
+        .optional(),
+      removeMembers: z.array(z.string().min(2).max(40)).optional(),
+    },
+    async (args) => {
+      const db = requireBusDb(env);
+      const updated = await updateAgentGroup(db, args);
+      return toPlainTextResult(JSON.stringify(updated, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_group_broadcast",
+    "Fan out a shared goal update or role-locked tasks to all (or selected) members of an Agent Bus group on its unified thread.",
+    {
+      groupId: z.string().min(2).max(48),
+      fromAddress: z.string().min(2).max(40),
+      body: z.string().min(1),
+      title: z.string().optional(),
+      targetAddresses: z.array(z.string().min(2).max(40)).optional(),
+      createTasks: z.boolean().default(true),
+      wake: z.boolean().optional(),
+      dependsOn: z.string().optional(),
+      repo: z.string().min(1).optional(),
+      branch: z.string().min(1).optional(),
+      prNumber: z.number().int().positive().optional(),
+      commitSha: z.string().min(1).optional(),
+    },
+    async (args) => {
+      const db = requireBusDb(env);
+      const result = await broadcastToAgentGroup(db, env, args);
+      return toPlainTextResult(JSON.stringify(result, null, 2));
     },
   );
 

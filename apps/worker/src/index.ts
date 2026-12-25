@@ -1,11 +1,18 @@
 import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import {
   AgentBusError,
+  broadcastToAgentGroup,
+  createAgentGroup,
   getAgentBusOverview,
+  getAgentGroup,
+  listAgentGroups,
   maybeSendBusWakePing,
   postAgentMessage,
   registerAgent,
   requireBusDb,
+  updateAgentGroup,
+  type AgentGroupStatus,
+  type GroupMemberRole,
   type WakeMode,
 } from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode, type AgentMode } from "./agent-mode";
@@ -182,6 +189,102 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           return Response.json({ error: err.message }, { status: err.status });
         }
         return Response.json({ error: "Failed to post agent message" }, { status: 500 });
+      }
+    }
+
+    if (request.method === "GET" && url.pathname === "/api/bus/groups") {
+      if (!env.COCKPIT_DB) {
+        return Response.json({ groups: [], note: "COCKPIT_DB not configured" });
+      }
+      const status = url.searchParams.get("status") as AgentGroupStatus | null;
+      const groups = await listAgentGroups(env.COCKPIT_DB, status ?? undefined);
+      return Response.json({ groups });
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/bus/groups") {
+      try {
+        const db = requireBusDb(env);
+        const body = (await request.json()) as {
+          id?: string;
+          name?: string;
+          goal?: string;
+          coordinatorAddress?: string;
+          members?: Array<string | { address: string; roleInGroup?: GroupMemberRole }>;
+          maxHops?: number;
+        };
+        const group = await createAgentGroup(db, {
+          id: body.id,
+          name: body.name ?? "",
+          goal: body.goal ?? "",
+          coordinatorAddress: body.coordinatorAddress ?? "human",
+          members: body.members ?? [],
+          maxHops: body.maxHops,
+        });
+        return Response.json(group, { status: 201 });
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Failed to create agent group" }, { status: 500 });
+      }
+    }
+
+    const groupMatch = url.pathname.match(/^\/api\/bus\/groups\/([a-z0-9_-]+)(?:\/(broadcast|members))?$/i);
+    if (groupMatch && groupMatch[1]) {
+      const groupId = groupMatch[1];
+      const subAction = groupMatch[2];
+      try {
+        const db = requireBusDb(env);
+        if (request.method === "GET" && !subAction) {
+          const group = await getAgentGroup(db, groupId);
+          if (!group) return Response.json({ error: "Group not found" }, { status: 404 });
+          return Response.json(group);
+        }
+        if (request.method === "POST" && subAction === "members") {
+          const body = (await request.json()) as {
+            goal?: string;
+            status?: AgentGroupStatus;
+            addMembers?: Array<string | { address: string; roleInGroup?: GroupMemberRole }>;
+            removeMembers?: string[];
+          };
+          const updated = await updateAgentGroup(db, { groupId, ...body });
+          return Response.json(updated);
+        }
+        if (request.method === "POST" && subAction === "broadcast") {
+          const body = (await request.json()) as {
+            fromAddress?: string;
+            body?: string;
+            title?: string;
+            targetAddresses?: string[];
+            createTasks?: boolean;
+            wake?: boolean;
+            dependsOn?: string;
+            repo?: string;
+            branch?: string;
+            prNumber?: number;
+            commitSha?: string;
+          };
+          const result = await broadcastToAgentGroup(db, env, {
+            groupId,
+            fromAddress: body.fromAddress ?? "human",
+            body: body.body ?? "",
+            title: body.title,
+            targetAddresses: body.targetAddresses,
+            createTasks: body.createTasks,
+            wake: body.wake,
+            dependsOn: body.dependsOn,
+            repo: body.repo,
+            branch: body.branch,
+            prNumber: body.prNumber,
+            commitSha: body.commitSha,
+          });
+          return Response.json(result);
+        }
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Agent group operation failed" }, { status: 500 });
       }
     }
 
