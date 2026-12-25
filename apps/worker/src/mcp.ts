@@ -7,6 +7,7 @@ import {
   completeAgentTask,
   createAgentGroup,
   getAgentGroup,
+  getWaveStatus,
   listAgentDirectory,
   listAgentGroups,
   maybeSendBusWakePing,
@@ -347,6 +348,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       threadId: z.string().optional(),
       title: z.string().optional(),
       maxHops: z.number().int().min(1).max(25).optional(),
+      waveId: z.string().min(1).optional(),
       dependsOn: z.string().optional(),
       createTask: z.boolean().default(true),
       requiresReview: z.boolean().optional(),
@@ -396,13 +398,14 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_read_thread",
-    "Read the full ordered message history and task states for an Agent Bus thread in D1.",
+    "Read the full ordered message history and task states for an Agent Bus thread in D1. Optionally filter to a single waveId.",
     {
       threadId: z.string().min(1),
+      waveId: z.string().min(1).optional(),
     },
-    async ({ threadId }) => {
+    async ({ threadId, waveId }) => {
       const db = requireBusDb(env);
-      const thread = await readAgentThread(db, threadId);
+      const thread = await readAgentThread(db, threadId, waveId);
       return toPlainTextResult(JSON.stringify(thread, null, 2));
     },
   );
@@ -450,13 +453,14 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_get_group",
-    "Inspect a single Agent Bus group/mission including its shared goal, members, and full shared thread of tasks and messages.",
+    "Inspect a single Agent Bus group/mission including its shared goal, members, pinned artifacts, and shared thread of tasks and messages. Optionally filter tasks/messages by waveId.",
     {
       groupId: z.string().min(2).max(48),
+      waveId: z.string().min(1).optional(),
     },
-    async ({ groupId }) => {
+    async ({ groupId, waveId }) => {
       const db = requireBusDb(env);
-      const group = await getAgentGroup(db, groupId);
+      const group = await getAgentGroup(db, groupId, waveId);
       if (!group) {
         return toPlainTextResult(JSON.stringify({ found: false, groupId }, null, 2));
       }
@@ -500,6 +504,8 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       fromAddress: z.string().min(2).max(40),
       body: z.string().min(1),
       title: z.string().optional(),
+      waveId: z.string().min(1).optional(),
+      onWaveCompleteWake: z.boolean().optional(),
       targetAddresses: z.array(z.string().min(2).max(40)).optional(),
       createTasks: z.boolean().default(true),
       requiresReview: z.boolean().optional(),
@@ -550,6 +556,19 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       const db = requireBusDb(env);
       const result = await reviewAgentTask(db, args, env);
       return toPlainTextResult(JSON.stringify(result, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_wave_status",
+    "Return a compact coordinator summary for a broadcast wave: { waveId, isComplete, pendingRoles, inProgressRoles, doneRoles, summaries } without reading full message bodies.",
+    {
+      waveId: z.string().min(1),
+    },
+    async ({ waveId }) => {
+      const db = requireBusDb(env);
+      const status = await getWaveStatus(db, waveId);
+      return toPlainTextResult(JSON.stringify(status, null, 2));
     },
   );
 

@@ -5,6 +5,7 @@ import {
   createAgentGroup,
   getAgentBusOverview,
   getAgentGroup,
+  getWaveStatus,
   listAgentGroups,
   listGroupArtifacts,
   maybeSendBusWakePing,
@@ -242,7 +243,8 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
       try {
         const db = requireBusDb(env);
         if (request.method === "GET" && !subAction) {
-          const group = await getAgentGroup(db, groupId);
+          const waveId = url.searchParams.get("waveId") ?? undefined;
+          const group = await getAgentGroup(db, groupId, waveId);
           if (!group) return Response.json({ error: "Group not found" }, { status: 404 });
           return Response.json(group);
         }
@@ -286,6 +288,8 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             fromAddress?: string;
             body?: string;
             title?: string;
+            waveId?: string;
+            onWaveCompleteWake?: boolean;
             targetAddresses?: string[];
             createTasks?: boolean;
             requiresReview?: boolean;
@@ -301,6 +305,8 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             fromAddress: body.fromAddress ?? "human",
             body: body.body ?? "",
             title: body.title,
+            waveId: body.waveId,
+            onWaveCompleteWake: body.onWaveCompleteWake,
             targetAddresses: body.targetAddresses,
             createTasks: body.createTasks,
             requiresReview: body.requiresReview,
@@ -318,6 +324,20 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           return Response.json({ error: err.message }, { status: err.status });
         }
         return Response.json({ error: "Agent group operation failed" }, { status: 500 });
+      }
+    }
+
+    const waveMatch = url.pathname.match(/^\/api\/bus\/waves\/([a-z0-9._-]+)$/i);
+    if (request.method === "GET" && waveMatch && waveMatch[1]) {
+      try {
+        const db = requireBusDb(env);
+        const status = await getWaveStatus(db, waveMatch[1]);
+        return Response.json(status);
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Wave status lookup failed" }, { status: 500 });
       }
     }
 
