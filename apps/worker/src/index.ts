@@ -6,12 +6,16 @@ import {
   getAgentBusOverview,
   getAgentGroup,
   listAgentGroups,
+  listGroupArtifacts,
   maybeSendBusWakePing,
+  pinGroupArtifact,
   postAgentMessage,
   registerAgent,
   requireBusDb,
+  reviewAgentTask,
   updateAgentGroup,
   type AgentGroupStatus,
+  type GroupArtifactKind,
   type GroupMemberRole,
   type WakeMode,
 } from "./agent-bus";
@@ -154,6 +158,7 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           body?: string;
           maxHops?: number;
           createTask?: boolean;
+          requiresReview?: boolean;
           wake?: boolean;
           repo?: string;
           branch?: string;
@@ -168,6 +173,7 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           body: body.body ?? "",
           maxHops: body.maxHops,
           createTask: body.createTask,
+          requiresReview: body.requiresReview,
           wake: body.wake,
           repo: body.repo,
           branch: body.branch,
@@ -229,7 +235,7 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
       }
     }
 
-    const groupMatch = url.pathname.match(/^\/api\/bus\/groups\/([a-z0-9_-]+)(?:\/(broadcast|members))?$/i);
+    const groupMatch = url.pathname.match(/^\/api\/bus\/groups\/([a-z0-9_-]+)(?:\/(broadcast|members|artifacts))?$/i);
     if (groupMatch && groupMatch[1]) {
       const groupId = groupMatch[1];
       const subAction = groupMatch[2];
@@ -240,10 +246,35 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           if (!group) return Response.json({ error: "Group not found" }, { status: 404 });
           return Response.json(group);
         }
+        if (request.method === "GET" && subAction === "artifacts") {
+          const artifacts = await listGroupArtifacts(db, groupId);
+          return Response.json({ artifacts });
+        }
+        if (request.method === "POST" && subAction === "artifacts") {
+          const body = (await request.json()) as {
+            key?: string;
+            kind?: GroupArtifactKind;
+            title?: string;
+            uri?: string;
+            summary?: string;
+            pinnedBy?: string;
+          };
+          const artifact = await pinGroupArtifact(db, {
+            groupId,
+            key: body.key ?? "",
+            kind: body.kind,
+            title: body.title ?? "",
+            uri: body.uri ?? "",
+            summary: body.summary,
+            pinnedBy: body.pinnedBy ?? "human",
+          });
+          return Response.json(artifact, { status: 201 });
+        }
         if (request.method === "POST" && subAction === "members") {
           const body = (await request.json()) as {
             goal?: string;
             status?: AgentGroupStatus;
+            maxHops?: number;
             addMembers?: Array<string | { address: string; roleInGroup?: GroupMemberRole }>;
             removeMembers?: string[];
           };
@@ -257,6 +288,7 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             title?: string;
             targetAddresses?: string[];
             createTasks?: boolean;
+            requiresReview?: boolean;
             wake?: boolean;
             dependsOn?: string;
             repo?: string;
@@ -271,6 +303,7 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             title: body.title,
             targetAddresses: body.targetAddresses,
             createTasks: body.createTasks,
+            requiresReview: body.requiresReview,
             wake: body.wake,
             dependsOn: body.dependsOn,
             repo: body.repo,
@@ -285,6 +318,36 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           return Response.json({ error: err.message }, { status: err.status });
         }
         return Response.json({ error: "Agent group operation failed" }, { status: 500 });
+      }
+    }
+
+    const reviewMatch = url.pathname.match(/^\/api\/bus\/tasks\/([a-z0-9_-]+)\/review$/i);
+    if (request.method === "POST" && reviewMatch && reviewMatch[1]) {
+      try {
+        const db = requireBusDb(env);
+        const body = (await request.json()) as {
+          reviewerAddress?: string;
+          decision?: "approve" | "request_changes";
+          notes?: string;
+          wake?: boolean;
+        };
+        const result = await reviewAgentTask(
+          db,
+          {
+            taskId: reviewMatch[1],
+            reviewerAddress: body.reviewerAddress ?? "human",
+            decision: body.decision === "request_changes" ? "request_changes" : "approve",
+            notes: body.notes ?? "",
+            wake: body.wake,
+          },
+          env,
+        );
+        return Response.json(result);
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Task review operation failed" }, { status: 500 });
       }
     }
 

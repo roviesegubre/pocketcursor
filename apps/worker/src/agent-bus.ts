@@ -1,10 +1,17 @@
 import type { Env } from "./env";
 
 export type WakeMode = "manual" | "email" | "poll";
-export type AgentTaskStatus = "pending" | "in_progress" | "blocked" | "done" | "needs_human";
+export type AgentTaskStatus =
+  | "pending"
+  | "in_progress"
+  | "blocked"
+  | "pending_review"
+  | "done"
+  | "needs_human";
 
 export const DEFAULT_MAX_HOPS = 3;
 export const HARD_MAX_HOPS = 5;
+export const HOP_WARNING_RATIO = 0.8;
 
 const ADDRESS_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
 
@@ -29,6 +36,9 @@ export interface AgentTaskRow {
   max_hops: number;
   claimed_by: string | null;
   result_summary: string | null;
+  requires_review?: number;
+  reviewed_by?: string | null;
+  review_notes?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -74,6 +84,15 @@ export function clampMaxHops(requested?: number, hardCap = HARD_MAX_HOPS): numbe
     return DEFAULT_MAX_HOPS;
   }
   return Math.max(1, Math.min(hardCap, Math.floor(requested)));
+}
+
+export function computeHopWarning(hopCount: number, maxHops: number): string | null {
+  if (hopCount > maxHops) return null;
+  const threshold = Math.ceil(maxHops * HOP_WARNING_RATIO);
+  if (hopCount >= threshold) {
+    return `Approaching hop limit (${hopCount}/${maxHops} hops used). Summarize progress or escalate to human soon.`;
+  }
+  return null;
 }
 
 export function requireBusDb(env: Env): D1Database {
@@ -147,6 +166,7 @@ export interface PostMessageResult {
   hopCount: number;
   maxHops: number;
   hopLimitReached: boolean;
+  hopWarning?: string | null;
   shouldWake: boolean;
   triggerTag: string;
   taskStatus: AgentTaskStatus | null;
@@ -182,8 +202,10 @@ export async function postAgentMessage(
     title?: string;
     body: string;
     maxHops?: number;
+    hopCountOverride?: number;
     dependsOn?: string;
     createTask?: boolean;
+    requiresReview?: boolean;
     wake?: boolean;
     repo?: string;
     branch?: string;
@@ -205,16 +227,26 @@ export async function postAgentMessage(
   });
 
   const threadId = input.threadId?.trim() || `thread-${crypto.randomUUID().slice(0, 8)}`;
-  const maxHops = clampMaxHops(input.maxHops, threadId.startsWith("group-") ? GROUP_HARD_MAX_HOPS : HARD_MAX_HOPS);
+  const isGroupThread = threadId.startsWith("group-");
+  const maxHops = isGroupThread
+    ? clampGroupMaxHops(input.maxHops)
+    : clampMaxHops(input.maxHops, HARD_MAX_HOPS);
 
-  const prev = await db
-    .prepare("SELECT MAX(hop_count) AS max_hop FROM agent_messages WHERE thread_id = ?")
-    .bind(threadId)
-    .first<{ max_hop: number | null }>();
+  let hopCount: number;
+  if (typeof input.hopCountOverride === "number" && Number.isFinite(input.hopCountOverride)) {
+    hopCount = Math.max(1, Math.floor(input.hopCountOverride));
+  } else {
+    const prev = await db
+      .prepare("SELECT MAX(hop_count) AS max_hop FROM agent_messages WHERE thread_id = ?")
+      .bind(threadId)
+      .first<{ max_hop: number | null }>();
+    hopCount = (prev?.max_hop ?? 0) + 1;
+  }
 
-  const hopCount = (prev?.max_hop ?? 0) + 1;
   const hopLimitReached = hopCount > maxHops;
+  const hopWarning = computeHopWarning(hopCount, maxHops);
   const createTask = input.createTask ?? true;
+  const requiresReview = input.requiresReview ? 1 : 0;
   const taskId = createTask ? `task-${crypto.randomUUID().slice(0, 8)}` : null;
 
   let taskStatus: AgentTaskStatus | null = null;
@@ -236,8 +268,8 @@ export async function postAgentMessage(
     await db
       .prepare(
         `INSERT INTO agent_tasks (
-           id, thread_id, from_address, to_address, title, payload, status, depends_on, hop_count, max_hops
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           id, thread_id, from_address, to_address, title, payload, status, depends_on, hop_count, max_hops, requires_review
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         taskId,
@@ -250,6 +282,7 @@ export async function postAgentMessage(
         dependsOn,
         hopCount,
         maxHops,
+        requiresReview,
       )
       .run();
   }
@@ -274,6 +307,7 @@ export async function postAgentMessage(
     hopCount,
     maxHops,
     hopLimitReached,
+    hopWarning,
     shouldWake,
     triggerTag,
     taskStatus,
@@ -399,6 +433,77 @@ export async function claimAgentTask(
   return { claimed: true, task: claimedRow };
 }
 
+export interface UnblockedDependentResult {
+  taskId: string;
+  threadId: string;
+  toAddress: string;
+  fromAddress: string;
+  hopCount: number;
+  wake: { sent: boolean; status?: number; reason?: string };
+}
+
+export async function unblockAndWakeDependents(
+  db: D1Database,
+  parentTaskId: string,
+  env?: Env,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+): Promise<UnblockedDependentResult[]> {
+  const childrenRes = await db
+    .prepare(
+      `SELECT * FROM agent_tasks
+       WHERE depends_on = ? AND status = 'blocked'
+       ORDER BY created_at ASC`,
+    )
+    .bind(parentTaskId)
+    .all<AgentTaskRow>();
+
+  const unblocked: UnblockedDependentResult[] = [];
+  for (const child of childrenRes.results) {
+    const upd = await db
+      .prepare(
+        `UPDATE agent_tasks
+         SET status = 'pending', updated_at = datetime('now')
+         WHERE id = ? AND status = 'blocked'`,
+      )
+      .bind(child.id)
+      .run();
+
+    if ((upd.meta?.changes ?? 0) === 0) continue;
+
+    const hopLimitReached = child.hop_count > child.max_hops;
+    const wake = env
+      ? await maybeSendBusWakePing(
+          env,
+          {
+            threadId: child.thread_id,
+            taskId: child.id,
+            fromAddress: child.from_address,
+            toAddress: child.to_address,
+            hopCount: child.hop_count,
+            maxHops: child.max_hops,
+            hopLimitReached,
+            hopWarning: computeHopWarning(child.hop_count, child.max_hops),
+            shouldWake: !hopLimitReached,
+            triggerTag: buildTriggerTag(child.to_address),
+            taskStatus: "pending",
+          },
+          fetchImpl,
+        )
+      : { sent: false, reason: "webhook_not_configured" };
+
+    unblocked.push({
+      taskId: child.id,
+      threadId: child.thread_id,
+      toAddress: child.to_address,
+      fromAddress: child.from_address,
+      hopCount: child.hop_count,
+      wake,
+    });
+  }
+
+  return unblocked;
+}
+
 export async function completeAgentTask(
   db: D1Database,
   input: {
@@ -406,12 +511,32 @@ export async function completeAgentTask(
     resultSummary: string;
     status?: "done" | "needs_human";
   },
-): Promise<AgentTaskRow> {
-  const status = input.status ?? "done";
+  env?: Env,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+): Promise<
+  AgentTaskRow & {
+    awaitingReview: boolean;
+    unblockedDependents: UnblockedDependentResult[];
+  }
+> {
+  const requestedStatus = input.status ?? "done";
   const summary = input.resultSummary.trim();
   if (!summary) {
     throw new AgentBusError("resultSummary is required.", 400);
   }
+
+  const taskId = input.taskId.trim();
+  const existing = await db
+    .prepare("SELECT * FROM agent_tasks WHERE id = ?")
+    .bind(taskId)
+    .first<AgentTaskRow>();
+
+  if (!existing) {
+    throw new AgentBusError(`Task '${input.taskId}' not found.`, 404);
+  }
+
+  const awaitingReview = requestedStatus === "done" && existing.requires_review === 1;
+  const effectiveStatus: AgentTaskStatus = awaitingReview ? "pending_review" : requestedStatus;
 
   const res = await db
     .prepare(
@@ -419,7 +544,7 @@ export async function completeAgentTask(
        SET status = ?, result_summary = ?, updated_at = datetime('now')
        WHERE id = ?`,
     )
-    .bind(status, summary, input.taskId.trim())
+    .bind(effectiveStatus, summary, taskId)
     .run();
 
   if ((res.meta?.changes ?? 0) === 0) {
@@ -428,13 +553,174 @@ export async function completeAgentTask(
 
   const row = await db
     .prepare("SELECT * FROM agent_tasks WHERE id = ?")
-    .bind(input.taskId.trim())
+    .bind(taskId)
     .first<AgentTaskRow>();
 
   if (!row) {
     throw new AgentBusError(`Task '${input.taskId}' not found after update.`, 404);
   }
-  return row;
+
+  const unblockedDependents =
+    effectiveStatus === "done"
+      ? await unblockAndWakeDependents(db, row.id, env, fetchImpl)
+      : [];
+
+  return {
+    ...row,
+    awaitingReview,
+    unblockedDependents,
+  };
+}
+
+export interface ReviewTaskResult {
+  task: AgentTaskRow;
+  decision: "approve" | "request_changes";
+  reviewedBy: string;
+  unblockedDependents: UnblockedDependentResult[];
+  wake?: { sent: boolean; status?: number; reason?: string };
+}
+
+export async function reviewAgentTask(
+  db: D1Database,
+  input: {
+    taskId: string;
+    reviewerAddress: string;
+    decision: "approve" | "request_changes";
+    notes: string;
+    wake?: boolean;
+  },
+  env?: Env,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+): Promise<ReviewTaskResult> {
+  const taskId = input.taskId.trim();
+  const reviewerAddress = normalizeAddress(input.reviewerAddress);
+  const notes = input.notes.trim();
+  if (!notes) {
+    throw new AgentBusError("Review notes are required.", 400);
+  }
+
+  const task = await db
+    .prepare("SELECT * FROM agent_tasks WHERE id = ?")
+    .bind(taskId)
+    .first<AgentTaskRow>();
+
+  if (!task) {
+    throw new AgentBusError(`Task '${input.taskId}' not found.`, 404);
+  }
+  if (task.status !== "pending_review") {
+    throw new AgentBusError(
+      `Task '${task.id}' is '${task.status}', not 'pending_review'.`,
+      409,
+    );
+  }
+  if (reviewerAddress !== "human" && reviewerAddress === task.to_address) {
+    throw new AgentBusError(
+      `Agent '${reviewerAddress}' cannot review its own task '${task.id}'.`,
+      403,
+    );
+  }
+
+  const group = await db
+    .prepare("SELECT * FROM agent_groups WHERE thread_id = ?")
+    .bind(task.thread_id)
+    .first<AgentGroupRow>();
+
+  if (group) {
+    if (reviewerAddress !== "human") {
+      const member = await db
+        .prepare(
+          "SELECT group_id, agent_address, role_in_group, added_at FROM agent_group_members WHERE group_id = ? AND agent_address = ?",
+        )
+        .bind(group.id, reviewerAddress)
+        .first<AgentGroupMemberRow>();
+      if (!member || (member.role_in_group !== "lead" && member.role_in_group !== "reviewer")) {
+        throw new AgentBusError(
+          `Only a group 'lead', 'reviewer', or 'human' can review tasks in group '${group.id}'.`,
+          403,
+        );
+      }
+    }
+  } else if (reviewerAddress !== "human" && reviewerAddress !== task.from_address) {
+    throw new AgentBusError(
+      `Only the task requester ('${task.from_address}') or 'human' can review task '${task.id}'.`,
+      403,
+    );
+  }
+
+  if (input.decision === "approve") {
+    await db
+      .prepare(
+        `UPDATE agent_tasks
+         SET status = 'done', reviewed_by = ?, review_notes = ?, updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .bind(reviewerAddress, notes, task.id)
+      .run();
+
+    const updated = await db
+      .prepare("SELECT * FROM agent_tasks WHERE id = ?")
+      .bind(task.id)
+      .first<AgentTaskRow>();
+    if (!updated) {
+      throw new AgentBusError(`Task '${task.id}' not found after approval.`, 404);
+    }
+
+    const unblockedDependents = await unblockAndWakeDependents(db, task.id, env, fetchImpl);
+    return {
+      task: updated,
+      decision: "approve",
+      reviewedBy: reviewerAddress,
+      unblockedDependents,
+    };
+  }
+
+  // request_changes: reopen task as pending, clear claimed_by, record review notes, and optionally wake assignee
+  await db
+    .prepare(
+      `UPDATE agent_tasks
+       SET status = 'pending', claimed_by = NULL, reviewed_by = ?, review_notes = ?, updated_at = datetime('now')
+       WHERE id = ?`,
+    )
+    .bind(reviewerAddress, notes, task.id)
+    .run();
+
+  const updated = await db
+    .prepare("SELECT * FROM agent_tasks WHERE id = ?")
+    .bind(task.id)
+    .first<AgentTaskRow>();
+  if (!updated) {
+    throw new AgentBusError(`Task '${task.id}' not found after review update.`, 404);
+  }
+
+  const shouldWakeAssignee = input.wake ?? true;
+  const wake =
+    shouldWakeAssignee && env
+      ? await maybeSendBusWakePing(
+          env,
+          {
+            threadId: updated.thread_id,
+            taskId: updated.id,
+            fromAddress: reviewerAddress,
+            toAddress: updated.to_address,
+            hopCount: updated.hop_count,
+            maxHops: updated.max_hops,
+            hopLimitReached: updated.hop_count > updated.max_hops,
+            hopWarning: computeHopWarning(updated.hop_count, updated.max_hops),
+            shouldWake: updated.hop_count <= updated.max_hops,
+            triggerTag: buildTriggerTag(updated.to_address),
+            taskStatus: "pending",
+          },
+          fetchImpl,
+        )
+      : { sent: false, reason: shouldWakeAssignee ? "webhook_not_configured" : "wake_disabled" };
+
+  return {
+    task: updated,
+    decision: "request_changes",
+    reviewedBy: reviewerAddress,
+    unblockedDependents: [],
+    wake,
+  };
 }
 
 export async function readAgentThread(
@@ -574,11 +860,13 @@ export async function getAgentBusOverview(
 
 export type AgentGroupStatus = "active" | "paused" | "completed" | "archived";
 export type GroupMemberRole = "lead" | "member" | "reviewer";
+export type GroupArtifactKind = "pr" | "branch" | "commit" | "spec" | "doc" | "url" | "note";
 
-export const GROUP_DEFAULT_MAX_HOPS = 5;
-export const GROUP_HARD_MAX_HOPS = 10;
+export const GROUP_DEFAULT_MAX_HOPS = 10;
+export const GROUP_HARD_MAX_HOPS = 25;
 
 const GROUP_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
+const ARTIFACT_KEY_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;
 
 export interface AgentGroupRow {
   id: string;
@@ -599,12 +887,25 @@ export interface AgentGroupMemberRow {
   added_at: string;
 }
 
+export interface AgentGroupArtifactRow {
+  id: string;
+  group_id: string;
+  artifact_key: string;
+  kind: GroupArtifactKind;
+  title: string;
+  uri: string;
+  summary: string | null;
+  pinned_by: string;
+  updated_at: string;
+}
+
 export interface AgentGroupSummary extends AgentGroupRow {
   members: AgentGroupMemberRow[];
   taskCounts: Record<AgentTaskStatus, number>;
 }
 
 export interface AgentGroupDetails extends AgentGroupSummary {
+  artifacts: AgentGroupArtifactRow[];
   tasks: AgentTaskRow[];
   messages: AgentMessageRow[];
 }
@@ -625,6 +926,22 @@ export function normalizeGroupId(raw: string): string {
   return cleaned;
 }
 
+export function normalizeArtifactKey(raw: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 64);
+  if (!ARTIFACT_KEY_RE.test(cleaned)) {
+    throw new AgentBusError(
+      `Invalid artifact key '${raw}'. Use 2-64 lowercase letters, digits, dots, hyphens, or underscores.`,
+      400,
+    );
+  }
+  return cleaned;
+}
+
 export function clampGroupMaxHops(requested?: number): number {
   if (requested === undefined || Number.isNaN(requested)) {
     return GROUP_DEFAULT_MAX_HOPS;
@@ -637,6 +954,7 @@ function emptyTaskCounts(): Record<AgentTaskStatus, number> {
     pending: 0,
     in_progress: 0,
     blocked: 0,
+    pending_review: 0,
     done: 0,
     needs_human: 0,
   };
@@ -763,6 +1081,109 @@ export async function listAgentGroups(
   return summaries;
 }
 
+export async function listGroupArtifacts(
+  db: D1Database,
+  groupId: string,
+): Promise<AgentGroupArtifactRow[]> {
+  const id = normalizeGroupId(groupId);
+  const res = await db
+    .prepare(
+      "SELECT * FROM agent_group_artifacts WHERE group_id = ? ORDER BY updated_at DESC",
+    )
+    .bind(id)
+    .all<AgentGroupArtifactRow>();
+  return res.results;
+}
+
+export async function pinGroupArtifact(
+  db: D1Database,
+  input: {
+    groupId: string;
+    key: string;
+    kind?: GroupArtifactKind;
+    title: string;
+    uri: string;
+    summary?: string;
+    pinnedBy: string;
+  },
+): Promise<AgentGroupArtifactRow> {
+  const groupId = normalizeGroupId(input.groupId);
+  const artifactKey = normalizeArtifactKey(input.key);
+  const pinnedBy = normalizeAddress(input.pinnedBy);
+  const title = input.title.trim();
+  const uri = input.uri.trim();
+  const summary = input.summary?.trim() || null;
+  const kind: GroupArtifactKind = input.kind ?? "url";
+
+  if (!title) throw new AgentBusError("Artifact title is required.", 400);
+  if (!uri) throw new AgentBusError("Artifact URI or reference is required.", 400);
+
+  const group = await db
+    .prepare("SELECT * FROM agent_groups WHERE id = ?")
+    .bind(groupId)
+    .first<AgentGroupRow>();
+  if (!group) {
+    throw new AgentBusError(`Group '${groupId}' not found.`, 404);
+  }
+
+  if (pinnedBy !== "human") {
+    const member = await db
+      .prepare(
+        "SELECT group_id, agent_address, role_in_group, added_at FROM agent_group_members WHERE group_id = ? AND agent_address = ?",
+      )
+      .bind(groupId, pinnedBy)
+      .first<AgentGroupMemberRow>();
+    if (!member) {
+      throw new AgentBusError(
+        `Agent '${pinnedBy}' is not a member of group '${groupId}'.`,
+        403,
+      );
+    }
+  }
+
+  const id = `art-${crypto.randomUUID().slice(0, 8)}`;
+  await db
+    .prepare(
+      `INSERT INTO agent_group_artifacts (id, group_id, artifact_key, kind, title, uri, summary, pinned_by, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+       ON CONFLICT(group_id, artifact_key) DO UPDATE SET
+         kind = excluded.kind,
+         title = excluded.title,
+         uri = excluded.uri,
+         summary = excluded.summary,
+         pinned_by = excluded.pinned_by,
+         updated_at = datetime('now')`,
+    )
+    .bind(id, groupId, artifactKey, kind, title, uri, summary, pinnedBy)
+    .run();
+
+  await db
+    .prepare("UPDATE agent_groups SET updated_at = datetime('now') WHERE id = ?")
+    .bind(groupId)
+    .run();
+
+  const saved = await db
+    .prepare(
+      "SELECT * FROM agent_group_artifacts WHERE group_id = ? AND artifact_key = ?",
+    )
+    .bind(groupId, artifactKey)
+    .first<AgentGroupArtifactRow>();
+
+  return (
+    saved ?? {
+      id,
+      group_id: groupId,
+      artifact_key: artifactKey,
+      kind,
+      title,
+      uri,
+      summary,
+      pinned_by: pinnedBy,
+      updated_at: new Date().toISOString(),
+    }
+  );
+}
+
 export async function getAgentGroup(
   db: D1Database,
   groupId: string,
@@ -774,13 +1195,14 @@ export async function getAgentGroup(
     .first<AgentGroupRow>();
   if (!group) return null;
 
-  const [membersRes, thread] = await Promise.all([
+  const [membersRes, artifacts, thread] = await Promise.all([
     db
       .prepare(
         "SELECT group_id, agent_address, role_in_group, added_at FROM agent_group_members WHERE group_id = ? ORDER BY agent_address ASC",
       )
       .bind(group.id)
       .all<AgentGroupMemberRow>(),
+    listGroupArtifacts(db, group.id),
     readAgentThread(db, group.thread_id),
   ]);
 
@@ -792,6 +1214,7 @@ export async function getAgentGroup(
   return {
     ...group,
     members: membersRes.results,
+    artifacts,
     taskCounts,
     tasks: thread.tasks,
     messages: thread.messages,
@@ -804,6 +1227,7 @@ export async function updateAgentGroup(
     groupId: string;
     goal?: string;
     status?: AgentGroupStatus;
+    maxHops?: number;
     addMembers?: Array<string | { address: string; roleInGroup?: GroupMemberRole }>;
     removeMembers?: string[];
   },
@@ -819,14 +1243,16 @@ export async function updateAgentGroup(
 
   const nextGoal = input.goal?.trim() || existing.goal;
   const nextStatus = input.status ?? existing.status;
+  const nextMaxHops =
+    input.maxHops !== undefined ? clampGroupMaxHops(input.maxHops) : existing.max_hops;
 
   await db
     .prepare(
       `UPDATE agent_groups
-       SET goal = ?, status = ?, updated_at = datetime('now')
+       SET goal = ?, status = ?, max_hops = ?, updated_at = datetime('now')
        WHERE id = ?`,
     )
-    .bind(nextGoal, nextStatus, id)
+    .bind(nextGoal, nextStatus, nextMaxHops, id)
     .run();
 
   for (const item of input.addMembers ?? []) {
@@ -877,6 +1303,7 @@ export async function broadcastToAgentGroup(
     title?: string;
     targetAddresses?: string[];
     createTasks?: boolean;
+    requiresReview?: boolean;
     wake?: boolean;
     dependsOn?: string;
     repo?: string;
@@ -889,6 +1316,10 @@ export async function broadcastToAgentGroup(
   groupId: string;
   threadId: string;
   goal: string;
+  waveHopCount: number;
+  maxHops: number;
+  hopLimitReached: boolean;
+  hopWarning: string | null;
   deliveries: GroupBroadcastDelivery[];
 }> {
   const group = await getAgentGroup(db, input.groupId);
@@ -923,6 +1354,15 @@ export async function broadcastToAgentGroup(
     throw new AgentBusError("No valid recipient members to broadcast to.", 400);
   }
 
+  // Wave-level hop counting: one broadcast wave consumes 1 hop regardless of fan-out count.
+  const prev = await db
+    .prepare("SELECT MAX(hop_count) AS max_hop FROM agent_messages WHERE thread_id = ?")
+    .bind(group.thread_id)
+    .first<{ max_hop: number | null }>();
+  const waveHopCount = (prev?.max_hop ?? 0) + 1;
+  const hopLimitReached = waveHopCount > group.max_hops;
+  const hopWarning = computeHopWarning(waveHopCount, group.max_hops);
+
   const createTasks = input.createTasks ?? true;
   const groupContextBody = `[Group: ${group.name} (${group.id}) | Goal: ${group.goal}]
 
@@ -937,8 +1377,10 @@ ${input.body.trim()}`;
       title: input.title,
       body: groupContextBody,
       maxHops: group.max_hops,
+      hopCountOverride: waveHopCount,
       dependsOn: input.dependsOn,
       createTask: createTasks,
+      requiresReview: input.requiresReview,
       wake: input.wake,
       repo: input.repo,
       branch: input.branch,
@@ -958,6 +1400,10 @@ ${input.body.trim()}`;
     groupId: group.id,
     threadId: group.thread_id,
     goal: group.goal,
+    waveHopCount,
+    maxHops: group.max_hops,
+    hopLimitReached,
+    hopWarning,
     deliveries,
   };
 }

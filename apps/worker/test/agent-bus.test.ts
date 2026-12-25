@@ -1,22 +1,29 @@
 import { describe, expect, it } from "vitest";
 import {
   AgentBusError,
+  GROUP_DEFAULT_MAX_HOPS,
+  GROUP_HARD_MAX_HOPS,
   broadcastToAgentGroup,
   buildTriggerTag,
   claimAgentTask,
+  clampGroupMaxHops,
   clampMaxHops,
   completeAgentTask,
+  computeHopWarning,
   createAgentGroup,
   getAgentGroup,
   listAgentDirectory,
   listAgentGroups,
-  normalizeAddress,
   maybeSendBusWakePing,
+  normalizeAddress,
+  pinGroupArtifact,
   postAgentMessage,
   readAgentThread,
   registerAgent,
+  reviewAgentTask,
   updateAgentGroup,
   type AgentDirectoryEntry,
+  type AgentGroupArtifactRow,
   type AgentGroupMemberRow,
   type AgentGroupRow,
   type AgentMessageRow,
@@ -30,6 +37,7 @@ export function createMockBusDb(): D1Database {
   const messages: AgentMessageRow[] = [];
   const groups = new Map<string, AgentGroupRow>();
   const groupMembers = new Map<string, AgentGroupMemberRow>();
+  const groupArtifacts = new Map<string, AgentGroupArtifactRow>();
   let nextMsgId = 1;
 
   const makeStatement = (sql: string, params: unknown[] = []) => {
@@ -67,6 +75,7 @@ export function createMockBusDb(): D1Database {
             depends_on,
             hop_count,
             max_hops,
+            requires_review,
           ] = params as [
             string,
             string,
@@ -78,6 +87,7 @@ export function createMockBusDb(): D1Database {
             string | null,
             number,
             number,
+            number | undefined,
           ];
           tasks.set(id, {
             id,
@@ -92,6 +102,9 @@ export function createMockBusDb(): D1Database {
             max_hops,
             claimed_by: null,
             result_summary: null,
+            requires_review: requires_review ?? 0,
+            reviewed_by: null,
+            review_notes: null,
             created_at: `2026-12-23T00:00:0${tasks.size}Z`,
             updated_at: "2026-12-23T00:00:00Z",
           });
@@ -182,12 +195,72 @@ export function createMockBusDb(): D1Database {
           });
           return { success: true, meta: { changes: 1 } };
         }
-        if (normalized.startsWith("UPDATE agent_groups SET goal = ?, status = ?")) {
-          const [goal, status, id] = params as [string, AgentGroupRow["status"], string];
+        if (normalized.startsWith("UPDATE agent_tasks SET status = 'pending', updated_at =")) {
+          const [id] = params as [string];
+          const existing = tasks.get(id);
+          if (!existing || existing.status !== "blocked") {
+            return { success: true, meta: { changes: 0 } };
+          }
+          existing.status = "pending";
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("UPDATE agent_tasks SET status = 'done', reviewed_by = ?")) {
+          const [reviewed_by, review_notes, id] = params as [string, string, string];
+          const existing = tasks.get(id);
+          if (!existing) return { success: true, meta: { changes: 0 } };
+          existing.status = "done";
+          existing.reviewed_by = reviewed_by;
+          existing.review_notes = review_notes;
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("UPDATE agent_tasks SET status = 'pending', claimed_by = NULL")) {
+          const [reviewed_by, review_notes, id] = params as [string, string, string];
+          const existing = tasks.get(id);
+          if (!existing) return { success: true, meta: { changes: 0 } };
+          existing.status = "pending";
+          existing.claimed_by = null;
+          existing.reviewed_by = reviewed_by;
+          existing.review_notes = review_notes;
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("INSERT INTO agent_group_artifacts")) {
+          const [id, group_id, artifact_key, kind, title, uri, summary, pinned_by] = params as [
+            string,
+            string,
+            string,
+            AgentGroupArtifactRow["kind"],
+            string,
+            string,
+            string | null,
+            string,
+          ];
+          const mapKey = `${group_id}:${artifact_key}`;
+          const prev = groupArtifacts.get(mapKey);
+          groupArtifacts.set(mapKey, {
+            id: prev?.id ?? id,
+            group_id,
+            artifact_key,
+            kind,
+            title,
+            uri,
+            summary,
+            pinned_by,
+            updated_at: "2026-12-25T00:02:00Z",
+          });
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("UPDATE agent_groups SET goal = ?, status = ?, max_hops = ?")) {
+          const [goal, status, max_hops, id] = params as [
+            string,
+            AgentGroupRow["status"],
+            number,
+            string,
+          ];
           const existing = groups.get(id);
           if (!existing) return { success: true, meta: { changes: 0 } };
           existing.goal = goal;
           existing.status = status;
+          existing.max_hops = max_hops;
           return { success: true, meta: { changes: 1 } };
         }
         if (normalized.startsWith("UPDATE agent_groups SET updated_at =")) {
@@ -227,6 +300,27 @@ export function createMockBusDb(): D1Database {
         if (normalized.startsWith("SELECT * FROM agent_groups WHERE id = ?")) {
           const [id] = params as [string];
           return (groups.get(id) ?? null) as T | null;
+        }
+        if (normalized.startsWith("SELECT * FROM agent_groups WHERE thread_id = ?")) {
+          const [threadId] = params as [string];
+          const found = [...groups.values()].find((g) => g.thread_id === threadId) ?? null;
+          return found as T | null;
+        }
+        if (
+          normalized.startsWith(
+            "SELECT group_id, agent_address, role_in_group, added_at FROM agent_group_members WHERE group_id = ? AND agent_address = ?",
+          )
+        ) {
+          const [group_id, agent_address] = params as [string, string];
+          return (groupMembers.get(`${group_id}:${agent_address}`) ?? null) as T | null;
+        }
+        if (
+          normalized.startsWith(
+            "SELECT * FROM agent_group_artifacts WHERE group_id = ? AND artifact_key = ?",
+          )
+        ) {
+          const [group_id, artifact_key] = params as [string, string];
+          return (groupArtifacts.get(`${group_id}:${artifact_key}`) ?? null) as T | null;
         }
         throw new Error(`Unhandled first SQL: ${normalized}`);
       },
@@ -275,6 +369,18 @@ export function createMockBusDb(): D1Database {
           const results = [...tasks.values()]
             .filter((t) => t.thread_id === threadId)
             .map((t) => ({ status: t.status }));
+          return { results: results as T[] };
+        }
+        if (normalized.includes("FROM agent_tasks WHERE depends_on = ? AND status = 'blocked'")) {
+          const [dependsOn] = params as [string];
+          const results = [...tasks.values()].filter(
+            (t) => t.depends_on === dependsOn && t.status === "blocked",
+          );
+          return { results: results as T[] };
+        }
+        if (normalized.includes("FROM agent_group_artifacts WHERE group_id = ?")) {
+          const [group_id] = params as [string];
+          const results = [...groupArtifacts.values()].filter((a) => a.group_id === group_id);
           return { results: results as T[] };
         }
         throw new Error(`Unhandled all SQL: ${normalized}`);
@@ -662,5 +768,286 @@ describe("Agent Bus Groups (shared goal instances)", () => {
     const details = await getAgentGroup(db, "launch-team");
     expect(details?.taskCounts.pending).toBe(2);
     expect(details?.messages.length).toBe(4);
+  });
+});
+
+describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
+  it("uses wave-level hop counting, 10/25 group hop caps, and 80% soft warnings", async () => {
+    expect(GROUP_DEFAULT_MAX_HOPS).toBe(10);
+    expect(GROUP_HARD_MAX_HOPS).toBe(25);
+    expect(clampGroupMaxHops(undefined)).toBe(10);
+    expect(clampGroupMaxHops(50)).toBe(25);
+    expect(computeHopWarning(7, 10)).toBeNull();
+    expect(computeHopWarning(8, 10)).toContain("8/10");
+    expect(computeHopWarning(11, 10)).toBeNull();
+
+    const db = createMockBusDb();
+    const env = {} as never;
+    const group = await createAgentGroup(db, {
+      id: "inkdrop-org",
+      name: "InkDrop Corporate Org",
+      goal: "Coordinate 6 specialist agents cleanly.",
+      coordinatorAddress: "ceo-architect",
+      members: ["eng-kiosk", "eng-backend", "qa-tester", "ops-termux", "docs-writer"],
+      maxHops: 5,
+    });
+    expect(group.max_hops).toBe(5);
+
+    // Wave 1: 1-to-5 broadcast should consume ONLY 1 hop, not 5!
+    const wave1 = await broadcastToAgentGroup(db, env, {
+      groupId: "inkdrop-org",
+      fromAddress: "ceo-architect",
+      body: "Sprint 1 kickoff to all 5 specialists.",
+    });
+    expect(wave1.waveHopCount).toBe(1);
+    expect(wave1.hopLimitReached).toBe(false);
+    expect(wave1.hopWarning).toBeNull();
+    expect(wave1.deliveries).toHaveLength(5);
+    expect(wave1.deliveries.every((d) => d.posted.hopCount === 1)).toBe(true);
+
+    // Advance to wave 4 of 5 (80% threshold -> soft warning!)
+    await broadcastToAgentGroup(db, env, { groupId: "inkdrop-org", fromAddress: "ceo-architect", body: "Wave 2", createTasks: false });
+    await broadcastToAgentGroup(db, env, { groupId: "inkdrop-org", fromAddress: "ceo-architect", body: "Wave 3", createTasks: false });
+    const wave4 = await broadcastToAgentGroup(db, env, {
+      groupId: "inkdrop-org",
+      fromAddress: "ceo-architect",
+      body: "Wave 4 status check",
+      createTasks: false,
+    });
+    expect(wave4.waveHopCount).toBe(4);
+    expect(wave4.hopWarning).toContain("4/5");
+
+    // Bump maxHops via updateAgentGroup
+    const bumped = await updateAgentGroup(db, { groupId: "inkdrop-org", maxHops: 20 });
+    expect(bumped.max_hops).toBe(20);
+  });
+
+  it("auto-unblocks and wakes dependent child tasks when parent task completes", async () => {
+    const db = createMockBusDb();
+    const env = {
+      BUS_WAKE_WEBHOOK_URL: "https://script.google.com/macros/s/test/exec",
+    } as never;
+
+    const pinged: Array<{ to?: string; taskId?: string }> = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const payload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        to?: string;
+        taskId?: string;
+      };
+      pinged.push({ to: payload.to, taskId: payload.taskId });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const parent = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "builder",
+      threadId: "thread-dag",
+      body: "Build feature",
+    });
+    const child = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "qa-tester",
+      threadId: "thread-dag",
+      body: "Run QA after build",
+      dependsOn: parent.taskId!,
+    });
+    expect(child.taskStatus).toBe("blocked");
+    expect(child.shouldWake).toBe(false);
+
+    const completed = await completeAgentTask(
+      db,
+      { taskId: parent.taskId!, resultSummary: "Feature shipped" },
+      env,
+      mockFetch,
+    );
+    expect(completed.status).toBe("done");
+    expect(completed.unblockedDependents).toHaveLength(1);
+    expect(completed.unblockedDependents[0]?.taskId).toBe(child.taskId);
+    expect(completed.unblockedDependents[0]?.wake.sent).toBe(true);
+    expect(pinged).toEqual([{ to: "qa-tester", taskId: child.taskId }]);
+
+    const thread = await readAgentThread(db, "thread-dag");
+    const childRow = thread.tasks.find((t) => t.id === child.taskId);
+    expect(childRow?.status).toBe("pending");
+  });
+
+  it("pins and upserts shared group artifacts and blocks non-members", async () => {
+    const db = createMockBusDb();
+    await createAgentGroup(db, {
+      id: "artifact-team",
+      name: "Artifact Team",
+      goal: "Share specs and PR links cleanly.",
+      coordinatorAddress: "architect",
+      members: ["builder"],
+    });
+
+    await expect(
+      pinGroupArtifact(db, {
+        groupId: "artifact-team",
+        key: "main-pr",
+        kind: "pr",
+        title: "Unauthorized PR",
+        uri: "https://github.com/org/repo/pull/1",
+        pinnedBy: "outsider",
+      }),
+    ).rejects.toThrow(AgentBusError);
+
+    const firstPin = await pinGroupArtifact(db, {
+      groupId: "artifact-team",
+      key: "Main PR",
+      kind: "pr",
+      title: "InkDrop PR #2 (initial)",
+      uri: "https://github.com/JohnRovieSegubre/inkdrop/pull/2",
+      summary: "Initial kiosk fixes",
+      pinnedBy: "builder",
+    });
+    expect(firstPin.artifact_key).toBe("main-pr");
+
+    // Upsert same key updates in place
+    const updatedPin = await pinGroupArtifact(db, {
+      groupId: "artifact-team",
+      key: "main-pr",
+      kind: "pr",
+      title: "InkDrop PR #2 (ready)",
+      uri: "https://github.com/JohnRovieSegubre/inkdrop/pull/2",
+      summary: "P0 fixes verified",
+      pinnedBy: "architect",
+    });
+    expect(updatedPin.title).toBe("InkDrop PR #2 (ready)");
+    expect(updatedPin.pinned_by).toBe("architect");
+
+    const details = await getAgentGroup(db, "artifact-team");
+    expect(details?.artifacts).toHaveLength(1);
+    expect(details?.artifacts[0]?.title).toBe("InkDrop PR #2 (ready)");
+  });
+
+  it("enforces role-gated approval/sign-off and wakes downstream tasks only on approval", async () => {
+    const db = createMockBusDb();
+    const env = {
+      BUS_WAKE_WEBHOOK_URL: "https://script.google.com/macros/s/test/exec",
+    } as never;
+
+    const pinged: string[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const payload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { to?: string };
+      if (payload.to) pinged.push(payload.to);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    await createAgentGroup(db, {
+      id: "review-org",
+      name: "Review Org",
+      goal: "Ship with strict QA sign-off.",
+      coordinatorAddress: "architect",
+      members: [
+        { address: "builder", roleInGroup: "member" },
+        { address: "peer-dev", roleInGroup: "member" },
+        { address: "qa-lead", roleInGroup: "reviewer" },
+        { address: "deployer", roleInGroup: "member" },
+      ],
+    });
+
+    const buildWave = await broadcastToAgentGroup(
+      db,
+      env,
+      {
+        groupId: "review-org",
+        fromAddress: "architect",
+        targetAddresses: ["builder"],
+        title: "Build payment webhook",
+        body: "Implement Stripe webhook with signature verification.",
+        requiresReview: true,
+        wake: false,
+      },
+      mockFetch,
+    );
+    const buildTaskId = buildWave.deliveries[0]!.posted.taskId!;
+
+    const deployTask = await postAgentMessage(db, {
+      fromAddress: "architect",
+      toAddress: "deployer",
+      threadId: "group-review-org",
+      title: "Deploy after QA approval",
+      body: "Deploy once build task is approved.",
+      dependsOn: buildTaskId,
+    });
+    expect(deployTask.taskStatus).toBe("blocked");
+
+    // Builder completes -> transitions to pending_review, does NOT unblock deployer yet
+    const submitted = await completeAgentTask(
+      db,
+      { taskId: buildTaskId, resultSummary: "Implemented webhook handler" },
+      env,
+      mockFetch,
+    );
+    expect(submitted.status).toBe("pending_review");
+    expect(submitted.awaitingReview).toBe(true);
+    expect(submitted.unblockedDependents).toHaveLength(0);
+    expect(pinged).toEqual([]);
+
+    // Self-approval blocked (403)
+    await expect(
+      reviewAgentTask(db, {
+        taskId: buildTaskId,
+        reviewerAddress: "builder",
+        decision: "approve",
+        notes: "LGTM myself",
+      }),
+    ).rejects.toThrow(AgentBusError);
+
+    // Regular 'member' cannot approve (403)
+    await expect(
+      reviewAgentTask(db, {
+        taskId: buildTaskId,
+        reviewerAddress: "peer-dev",
+        decision: "approve",
+        notes: "Looks fine",
+      }),
+    ).rejects.toThrow(AgentBusError);
+
+    // Reviewer requests changes -> reopens as pending & wakes builder
+    const changes = await reviewAgentTask(
+      db,
+      {
+        taskId: buildTaskId,
+        reviewerAddress: "qa-lead",
+        decision: "request_changes",
+        notes: "Add idempotency check for duplicate webhook deliveries.",
+      },
+      env,
+      mockFetch,
+    );
+    expect(changes.task.status).toBe("pending");
+    expect(changes.task.claimed_by).toBeNull();
+    expect(changes.wake?.sent).toBe(true);
+    expect(pinged).toEqual(["builder"]);
+
+    // Builder re-submits -> pending_review again
+    await claimAgentTask(db, { claimedBy: "builder", taskId: buildTaskId });
+    await completeAgentTask(db, { taskId: buildTaskId, resultSummary: "Added idempotency guard" }, env, mockFetch);
+
+    // Reviewer approves -> marks done and auto-wakes deployer!
+    const approved = await reviewAgentTask(
+      db,
+      {
+        taskId: buildTaskId,
+        reviewerAddress: "qa-lead",
+        decision: "approve",
+        notes: "Idempotency verified. Approved!",
+      },
+      env,
+      mockFetch,
+    );
+    expect(approved.task.status).toBe("done");
+    expect(approved.task.reviewed_by).toBe("qa-lead");
+    expect(approved.unblockedDependents).toHaveLength(1);
+    expect(approved.unblockedDependents[0]?.toAddress).toBe("deployer");
+    expect(pinged).toEqual(["builder", "deployer"]);
   });
 });
