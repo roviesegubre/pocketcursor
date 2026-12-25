@@ -1,17 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
   AgentBusError,
+  broadcastToAgentGroup,
   buildTriggerTag,
   claimAgentTask,
   clampMaxHops,
   completeAgentTask,
+  createAgentGroup,
+  getAgentGroup,
   listAgentDirectory,
+  listAgentGroups,
   normalizeAddress,
   maybeSendBusWakePing,
   postAgentMessage,
   readAgentThread,
   registerAgent,
+  updateAgentGroup,
   type AgentDirectoryEntry,
+  type AgentGroupMemberRow,
+  type AgentGroupRow,
   type AgentMessageRow,
   type AgentTaskRow,
 } from "../src/agent-bus";
@@ -21,6 +28,8 @@ export function createMockBusDb(): D1Database {
   const directory = new Map<string, AgentDirectoryEntry>();
   const tasks = new Map<string, AgentTaskRow>();
   const messages: AgentMessageRow[] = [];
+  const groups = new Map<string, AgentGroupRow>();
+  const groupMembers = new Map<string, AgentGroupMemberRow>();
   let nextMsgId = 1;
 
   const makeStatement = (sql: string, params: unknown[] = []) => {
@@ -137,6 +146,62 @@ export function createMockBusDb(): D1Database {
           existing.result_summary = result_summary;
           return { success: true, meta: { changes: 1 } };
         }
+        if (normalized.startsWith("INSERT INTO agent_groups")) {
+          const [id, name, goal, coordinator_address, thread_id, max_hops] = params as [
+            string,
+            string,
+            string,
+            string,
+            string,
+            number,
+          ];
+          groups.set(id, {
+            id,
+            name,
+            goal,
+            coordinator_address,
+            thread_id,
+            status: "active",
+            max_hops,
+            created_at: "2026-12-25T00:00:00Z",
+            updated_at: "2026-12-25T00:00:00Z",
+          });
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("INSERT INTO agent_group_members")) {
+          const [group_id, agent_address, role_in_group] = params as [
+            string,
+            string,
+            AgentGroupMemberRow["role_in_group"],
+          ];
+          groupMembers.set(`${group_id}:${agent_address}`, {
+            group_id,
+            agent_address,
+            role_in_group,
+            added_at: "2026-12-25T00:00:00Z",
+          });
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("UPDATE agent_groups SET goal = ?, status = ?")) {
+          const [goal, status, id] = params as [string, AgentGroupRow["status"], string];
+          const existing = groups.get(id);
+          if (!existing) return { success: true, meta: { changes: 0 } };
+          existing.goal = goal;
+          existing.status = status;
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("UPDATE agent_groups SET updated_at =")) {
+          const [id] = params as [string];
+          const existing = groups.get(id);
+          if (!existing) return { success: true, meta: { changes: 0 } };
+          existing.updated_at = "2026-12-25T00:01:00Z";
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("DELETE FROM agent_group_members")) {
+          const [group_id, agent_address] = params as [string, string];
+          const deleted = groupMembers.delete(`${group_id}:${agent_address}`);
+          return { success: true, meta: { changes: deleted ? 1 : 0 } };
+        }
         throw new Error(`Unhandled run SQL: ${normalized}`);
       },
       async first<T>() {
@@ -158,6 +223,10 @@ export function createMockBusDb(): D1Database {
         if (normalized.startsWith("SELECT * FROM agent_tasks WHERE id = ?")) {
           const [id] = params as [string];
           return (tasks.get(id) ?? null) as T | null;
+        }
+        if (normalized.startsWith("SELECT * FROM agent_groups WHERE id = ?")) {
+          const [id] = params as [string];
+          return (groups.get(id) ?? null) as T | null;
         }
         throw new Error(`Unhandled first SQL: ${normalized}`);
       },
@@ -184,6 +253,28 @@ export function createMockBusDb(): D1Database {
         if (normalized.includes("FROM agent_messages WHERE thread_id = ?")) {
           const [threadId] = params as [string];
           const results = messages.filter((m) => m.thread_id === threadId);
+          return { results: results as T[] };
+        }
+        if (normalized.startsWith("SELECT * FROM agent_groups WHERE status = ?")) {
+          const [status] = params as [AgentGroupRow["status"]];
+          const results = [...groups.values()].filter((g) => g.status === status);
+          return { results: results as T[] };
+        }
+        if (normalized.startsWith("SELECT * FROM agent_groups ORDER BY")) {
+          return { results: [...groups.values()] as T[] };
+        }
+        if (normalized.includes("FROM agent_group_members WHERE group_id = ?")) {
+          const [group_id] = params as [string];
+          const results = [...groupMembers.values()]
+            .filter((m) => m.group_id === group_id)
+            .sort((a, b) => a.agent_address.localeCompare(b.agent_address));
+          return { results: results as T[] };
+        }
+        if (normalized.startsWith("SELECT status FROM agent_tasks WHERE thread_id = ?")) {
+          const [threadId] = params as [string];
+          const results = [...tasks.values()]
+            .filter((t) => t.thread_id === threadId)
+            .map((t) => ({ status: t.status }));
           return { results: results as T[] };
         }
         throw new Error(`Unhandled all SQL: ${normalized}`);
@@ -464,5 +555,112 @@ describe("Agent Bus address & hop guardrails", () => {
       "[Context: repo=JohnRovieSegubre/inkdrop | branch=fix/remove-upload-price-and-payment-debug | pr=#2 | commit=d45a19d]\n\nPlease review latest commit.",
     );
     expect(thread.tasks[0]?.title).toBe("Please review latest commit.");
+  });
+});
+
+describe("Agent Bus Groups (shared goal instances)", () => {
+  it("creates a shared goal group, lists progress, and updates members safely", async () => {
+    const db = createMockBusDb();
+    const group = await createAgentGroup(db, {
+      id: "inkdrop-kiosk-v2",
+      name: "InkDrop Kiosk Launch",
+      goal: "Ship P0 kiosk privacy, live printer banner, and paid-job recovery.",
+      coordinatorAddress: "pocketcursor-architect",
+      members: [
+        { address: "inkdrop-builder", roleInGroup: "member" },
+        { address: "qa-tester", roleInGroup: "reviewer" },
+      ],
+    });
+
+    expect(group.id).toBe("inkdrop-kiosk-v2");
+    expect(group.thread_id).toBe("group-inkdrop-kiosk-v2");
+    expect(group.members.map((m) => m.agent_address)).toEqual([
+      "inkdrop-builder",
+      "pocketcursor-architect",
+      "qa-tester",
+    ]);
+
+    await expect(
+      updateAgentGroup(db, {
+        groupId: "inkdrop-kiosk-v2",
+        removeMembers: ["pocketcursor-architect"],
+      }),
+    ).rejects.toThrow(AgentBusError);
+
+    const updated = await updateAgentGroup(db, {
+      groupId: "inkdrop-kiosk-v2",
+      addMembers: [{ address: "docs-writer", roleInGroup: "member" }],
+      removeMembers: ["qa-tester"],
+    });
+    expect(updated.members.map((m) => m.agent_address)).toEqual([
+      "docs-writer",
+      "inkdrop-builder",
+      "pocketcursor-architect",
+    ]);
+
+    const listed = await listAgentGroups(db, "active");
+    expect(listed).toHaveLength(1);
+    expect(listed[0]?.id).toBe("inkdrop-kiosk-v2");
+  });
+
+  it("fans out role-locked tasks on the shared group thread and respects silent broadcasts", async () => {
+    const db = createMockBusDb();
+    await createAgentGroup(db, {
+      id: "launch-team",
+      name: "Launch Team",
+      goal: "Coordinate backend, kiosk UI, and docs for V2 release.",
+      coordinatorAddress: "pocketcursor-architect",
+      members: ["inkdrop-builder", "docs-writer"],
+    });
+
+    const env = {
+      BUS_WAKE_WEBHOOK_URL: "https://script.google.com/macros/s/test/exec",
+    } as never;
+
+    const pinged: string[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const payload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { to?: string };
+      if (payload.to) pinged.push(payload.to);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const fanout = await broadcastToAgentGroup(
+      db,
+      env,
+      {
+        groupId: "launch-team",
+        fromAddress: "pocketcursor-architect",
+        title: "Kickoff P0 items",
+        body: "Implement idle auto-reset and live printer banner.",
+        repo: "JohnRovieSegubre/inkdrop",
+        branch: "feat/kiosk-p0",
+      },
+      mockFetch,
+    );
+
+    expect(fanout.threadId).toBe("group-launch-team");
+    expect(fanout.deliveries.map((d) => d.toAddress)).toEqual(["docs-writer", "inkdrop-builder"]);
+    expect(pinged).toEqual(["docs-writer", "inkdrop-builder"]);
+
+    // Silent informational update does not wake anyone
+    const silent = await broadcastToAgentGroup(
+      db,
+      env,
+      {
+        groupId: "launch-team",
+        fromAddress: "inkdrop-builder",
+        body: "Status update: idle timer done.",
+        createTasks: false,
+      },
+      mockFetch,
+    );
+    expect(silent.deliveries.every((d) => d.wake.sent === false && d.wake.reason === "wake_disabled")).toBe(true);
+
+    const details = await getAgentGroup(db, "launch-team");
+    expect(details?.taskCounts.pending).toBe(2);
+    expect(details?.messages.length).toBe(4);
   });
 });
