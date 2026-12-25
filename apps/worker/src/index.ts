@@ -146,6 +146,12 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           title?: string;
           body?: string;
           maxHops?: number;
+          createTask?: boolean;
+          wake?: boolean;
+          repo?: string;
+          branch?: string;
+          prNumber?: number;
+          commitSha?: string;
         };
         const posted = await postAgentMessage(db, {
           fromAddress: body.fromAddress ?? "human",
@@ -154,6 +160,12 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           title: body.title,
           body: body.body ?? "",
           maxHops: body.maxHops,
+          createTask: body.createTask,
+          wake: body.wake,
+          repo: body.repo,
+          branch: body.branch,
+          prNumber: body.prNumber,
+          commitSha: body.commitSha,
         });
         const wake = await maybeSendBusWakePing(env, posted);
         if (env.LIVE_HUB) {

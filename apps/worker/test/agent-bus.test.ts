@@ -110,9 +110,13 @@ export function createMockBusDb(): D1Database {
           return { success: true, meta: { changes: 1 } };
         }
         if (normalized.startsWith("UPDATE agent_tasks SET status = 'in_progress'")) {
-          const [claimed_by, id] = params as [string, string];
+          const [claimed_by, id, to_address] = params as [string, string, string];
           const existing = tasks.get(id);
-          if (!existing || (existing.status !== "pending" && existing.status !== "blocked")) {
+          if (
+            !existing ||
+            existing.to_address !== to_address ||
+            (existing.status !== "pending" && existing.status !== "blocked")
+          ) {
             return { success: true, meta: { changes: 0 } };
           }
           existing.status = "in_progress";
@@ -299,12 +303,21 @@ describe("Agent Bus address & hop guardrails", () => {
     expect(firstClaim.claimed).toBe(true);
     expect(firstClaim.task?.id).toBe(first.taskId);
 
-    // Second worker cannot claim the same task
+    // Mismatched role cannot claim another role's task
+    const wrongRoleClaim = await claimAgentTask(db, {
+      claimedBy: "other-role",
+      taskId: first.taskId ?? undefined,
+    });
+    expect(wrongRoleClaim.claimed).toBe(false);
+    expect(wrongRoleClaim.reason).toContain("addressed to 'coder'");
+
+    // Second worker for the same role cannot double-claim an already in-progress task
     const duplicateClaim = await claimAgentTask(db, {
-      claimedBy: "coder-2",
+      claimedBy: "coder",
       taskId: first.taskId ?? undefined,
     });
     expect(duplicateClaim.claimed).toBe(false);
+    expect(duplicateClaim.reason).toContain("already 'in_progress'");
 
     await completeAgentTask(db, {
       taskId: first.taskId!,
@@ -362,5 +375,94 @@ describe("Agent Bus address & hop guardrails", () => {
       }),
     );
     expect(ok).toEqual({ sent: true, status: 200 });
+  });
+
+  it("rejects mismatched role claims on pending tasks and toAddress overrides", async () => {
+    const db = createMockBusDb();
+    const posted = await postAgentMessage(db, {
+      fromAddress: "architect",
+      toAddress: "inkdrop-builder",
+      body: "Run InkDrop tests",
+    });
+
+    const wrongById = await claimAgentTask(db, {
+      claimedBy: "pocketcursor-architect",
+      taskId: posted.taskId ?? undefined,
+    });
+    expect(wrongById.claimed).toBe(false);
+    expect(wrongById.reason).toContain("addressed to 'inkdrop-builder'");
+
+    const wrongByAddress = await claimAgentTask(db, {
+      claimedBy: "pocketcursor-architect",
+      toAddress: "inkdrop-builder",
+    });
+    expect(wrongByAddress.claimed).toBe(false);
+    expect(wrongByAddress.reason).toContain("cannot claim tasks addressed to 'inkdrop-builder'");
+
+    const rightRole = await claimAgentTask(db, {
+      claimedBy: "inkdrop-builder",
+      taskId: posted.taskId ?? undefined,
+    });
+    expect(rightRole.claimed).toBe(true);
+  });
+
+  it("defaults shouldWake to false when createTask is false and honors explicit wake override", async () => {
+    const db = createMockBusDb();
+    const env = {
+      BUS_WAKE_WEBHOOK_URL: "https://script.google.com/macros/s/test/exec",
+    } as never;
+
+    const infoReply = await postAgentMessage(db, {
+      fromAddress: "inkdrop-builder",
+      toAddress: "pocketcursor-architect",
+      threadId: "thread-info",
+      body: "FYI all tests pass.",
+      createTask: false,
+    });
+    expect(infoReply.taskId).toBeNull();
+    expect(infoReply.shouldWake).toBe(false);
+
+    const skippedPing = await maybeSendBusWakePing(env, infoReply);
+    expect(skippedPing).toEqual({ sent: false, reason: "wake_disabled" });
+
+    const silentTask = await postAgentMessage(db, {
+      fromAddress: "architect",
+      toAddress: "coder",
+      threadId: "thread-info",
+      body: "Queue quietly for manual pickup",
+      createTask: true,
+      wake: false,
+    });
+    expect(silentTask.shouldWake).toBe(false);
+
+    const forcedWakeInfo = await postAgentMessage(db, {
+      fromAddress: "inkdrop-builder",
+      toAddress: "pocketcursor-architect",
+      threadId: "thread-info",
+      body: "Urgent FYI",
+      createTask: false,
+      wake: true,
+    });
+    expect(forcedWakeInfo.shouldWake).toBe(true);
+  });
+
+  it("prepends optional repo/branch/prNumber/commitSha context metadata cleanly", async () => {
+    const db = createMockBusDb();
+    const posted = await postAgentMessage(db, {
+      fromAddress: "inkdrop-builder",
+      toAddress: "pocketcursor-architect",
+      threadId: "thread-meta",
+      body: "Please review latest commit.",
+      repo: "JohnRovieSegubre/inkdrop",
+      branch: "fix/remove-upload-price-and-payment-debug",
+      prNumber: 2,
+      commitSha: "d45a19d",
+    });
+
+    const thread = await readAgentThread(db, posted.threadId);
+    expect(thread.messages[0]?.body).toBe(
+      "[Context: repo=JohnRovieSegubre/inkdrop | branch=fix/remove-upload-price-and-payment-debug | pr=#2 | commit=d45a19d]\n\nPlease review latest commit.",
+    );
+    expect(thread.tasks[0]?.title).toBe("Please review latest commit.");
   });
 });

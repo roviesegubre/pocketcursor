@@ -332,7 +332,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_post_message",
-    "Post a message (and optional pending/blocked task) to another agent address in D1 with hop-limit guardrails (default max 3, hard cap 5).",
+    "Post a message (and optional pending/blocked task) to another agent address in D1 with hop-limit guardrails (default max 3, hard cap 5). Wake ping defaults to createTask (set wake=false to stay silent or wake=true to force a wake ping on informational replies).",
     {
       fromAddress: z.string().min(2).max(40),
       toAddress: z.string().min(2).max(40),
@@ -342,6 +342,11 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       maxHops: z.number().int().min(1).max(5).optional(),
       dependsOn: z.string().optional(),
       createTask: z.boolean().default(true),
+      wake: z.boolean().optional(),
+      repo: z.string().min(1).optional(),
+      branch: z.string().min(1).optional(),
+      prNumber: z.number().int().positive().optional(),
+      commitSha: z.string().min(1).optional(),
     },
     async (args) => {
       const db = requireBusDb(env);
