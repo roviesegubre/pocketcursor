@@ -327,22 +327,28 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_register",
-    "Register or update an agent role address in PocketCursor's D1 Agent Directory so other chats/tasks can discover and message it.",
+    "Register or update an agent role address in PocketCursor's D1 Agent Directory (including optional dynamic conversationId for direct task-to-task handoffs, with Gmail PC-BUS wake as fallback).",
     {
       address: z.string().min(2).max(40),
       description: z.string().min(1),
       wakeMode: z.enum(["manual", "email", "poll"]).default("manual"),
+      conversationId: z.string().nullable().optional(),
     },
-    async ({ address, description, wakeMode }) => {
+    async ({ address, description, wakeMode, conversationId }) => {
       const db = requireBusDb(env);
-      const entry = await registerAgent(db, { address, description, wakeMode });
+      const entry = await registerAgent(db, {
+        address,
+        description,
+        wakeMode,
+        ...(conversationId !== undefined ? { conversationId } : {}),
+      });
       return toPlainTextResult(JSON.stringify(entry, null, 2));
     },
   );
 
   server.tool(
     "agent_list_directory",
-    "List all registered agent role addresses, descriptions, wake modes, and trigger tags in PocketCursor.",
+    "List all registered agent role addresses, descriptions, wake modes, trigger tags, and optional conversation_id wake addresses in PocketCursor.",
     {},
     async () => {
       const db = requireBusDb(env);

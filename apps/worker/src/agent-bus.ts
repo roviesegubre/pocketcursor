@@ -98,12 +98,14 @@ export function parseJsonSafe<T>(raw: string | null | undefined): T | null {
 }
 
 const ADDRESS_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
+const CONVERSATION_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$/;
 
 export interface AgentDirectoryEntry {
   address: string;
   description: string;
   wake_mode: WakeMode;
   trigger_tag: string;
+  conversation_id?: string | null;
   last_woken_at?: string | null;
   wake_cooldown_sec?: number;
   updated_at: string;
@@ -284,12 +286,27 @@ export function requireBusDb(env: Env): D1Database {
   return env.COCKPIT_DB;
 }
 
+function normalizeConversationId(value: string | null | undefined): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!CONVERSATION_ID_RE.test(trimmed)) {
+    throw new AgentBusError(
+      "conversationId must be 3-128 chars of letters, numbers, underscores, or hyphens.",
+      400,
+    );
+  }
+  return trimmed;
+}
+
 export async function registerAgent(
   db: D1Database,
   input: {
     address: string;
     description: string;
     wakeMode?: WakeMode;
+    conversationId?: string | null;
   },
 ): Promise<AgentDirectoryEntry> {
   const address = normalizeAddress(input.address);
@@ -299,23 +316,26 @@ export async function registerAgent(
   }
   const wakeMode: WakeMode = input.wakeMode ?? "manual";
   const triggerTag = buildTriggerTag(address);
+  const hasConversationId = input.conversationId !== undefined;
+  const conversationId = normalizeConversationId(input.conversationId) ?? null;
 
   await db
     .prepare(
-      `INSERT INTO agent_directory (address, description, wake_mode, trigger_tag, updated_at)
-       VALUES (?, ?, ?, ?, datetime('now'))
+      `INSERT INTO agent_directory (address, description, wake_mode, trigger_tag, conversation_id, updated_at)
+       VALUES (?, ?, ?, ?, ?, datetime('now'))
        ON CONFLICT(address) DO UPDATE SET
          description = excluded.description,
          wake_mode = excluded.wake_mode,
          trigger_tag = excluded.trigger_tag,
+         conversation_id = CASE WHEN ? = 1 THEN excluded.conversation_id ELSE agent_directory.conversation_id END,
          updated_at = datetime('now')`,
     )
-    .bind(address, description, wakeMode, triggerTag)
+    .bind(address, description, wakeMode, triggerTag, conversationId, hasConversationId ? 1 : 0)
     .run();
 
   const row = await db
     .prepare(
-      "SELECT address, description, wake_mode, trigger_tag, updated_at FROM agent_directory WHERE address = ?",
+      "SELECT address, description, wake_mode, trigger_tag, conversation_id, last_woken_at, wake_cooldown_sec, updated_at FROM agent_directory WHERE address = ?",
     )
     .bind(address)
     .first<AgentDirectoryEntry>();
@@ -326,6 +346,7 @@ export async function registerAgent(
       description,
       wake_mode: wakeMode,
       trigger_tag: triggerTag,
+      conversation_id: conversationId,
       updated_at: new Date().toISOString(),
     }
   );
@@ -334,7 +355,7 @@ export async function registerAgent(
 export async function listAgentDirectory(db: D1Database): Promise<AgentDirectoryEntry[]> {
   const res = await db
     .prepare(
-      "SELECT address, description, wake_mode, trigger_tag, last_woken_at, wake_cooldown_sec, updated_at FROM agent_directory ORDER BY address ASC",
+      "SELECT address, description, wake_mode, trigger_tag, conversation_id, last_woken_at, wake_cooldown_sec, updated_at FROM agent_directory ORDER BY address ASC",
     )
     .all<AgentDirectoryEntry>();
   return res.results;
@@ -1788,7 +1809,7 @@ export async function getAgentBusOverview(
   const [agentsRes, tasksRes, messagesRes] = await Promise.all([
     db
       .prepare(
-        "SELECT address, description, wake_mode, trigger_tag, updated_at FROM agent_directory ORDER BY address ASC",
+        "SELECT address, description, wake_mode, trigger_tag, conversation_id, last_woken_at, wake_cooldown_sec, updated_at FROM agent_directory ORDER BY address ASC",
       )
       .all<AgentDirectoryEntry>(),
     db

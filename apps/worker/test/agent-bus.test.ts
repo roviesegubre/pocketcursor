@@ -68,17 +68,29 @@ export function createMockBusDb(): D1Database {
           return { meta: { changes: existing ? 1 : 0 } };
         }
         if (normalized.startsWith("INSERT INTO agent_directory")) {
-          const [address, description, wake_mode, trigger_tag] = params as [
-            string,
-            string,
-            AgentDirectoryEntry["wake_mode"],
-            string,
-          ];
+          const [address, description, wake_mode, trigger_tag, conversation_id, updateConv] =
+            params as [
+              string,
+              string,
+              AgentDirectoryEntry["wake_mode"],
+              string,
+              string | null,
+              number,
+            ];
+          const existing = directory.get(address);
+          const nextConversationId = existing
+            ? updateConv === 1
+              ? conversation_id
+              : (existing.conversation_id ?? null)
+            : conversation_id;
           directory.set(address, {
             address,
             description,
             wake_mode,
             trigger_tag,
+            conversation_id: nextConversationId,
+            last_woken_at: existing?.last_woken_at ?? null,
+            wake_cooldown_sec: existing?.wake_cooldown_sec ?? 900,
             updated_at: "2026-12-23T00:00:00Z",
           });
           return { success: true, meta: { changes: 1 } };
@@ -1938,5 +1950,77 @@ describe("Agent Bus v2 Upgrades (6 architectural improvements)", () => {
     expect(directWake.results).toHaveLength(2);
     expect(directWake.results.every((r) => r.wake.sent)).toBe(true);
     expect(woken.map((w) => w.to)).toEqual(["finance", "qa-ops"]);
+  });
+});
+
+describe("hybrid doorbell dynamic conversation_id", () => {
+  it("stores, preserves on omitted update, clears on null/empty, and rejects invalid conversationId", async () => {
+    const db = createMockBusDb();
+
+    const created = await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder role",
+      wakeMode: "email",
+      conversationId: "c_abc123def456",
+    });
+    expect(created.conversation_id).toBe("c_abc123def456");
+
+    // Updating description without passing conversationId must preserve existing wake address
+    const updated = await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder role v2",
+      wakeMode: "email",
+    });
+    expect(updated.description).toBe("Builder role v2");
+    expect(updated.conversation_id).toBe("c_abc123def456");
+
+    // Rotating to a new conversationId replaces it cleanly
+    const rotated = await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder role v2",
+      wakeMode: "email",
+      conversationId: "c_newthread789",
+    });
+    expect(rotated.conversation_id).toBe("c_newthread789");
+
+    // Listing directory exposes conversation_id
+    const dir = await listAgentDirectory(db);
+    expect(dir.find((a) => a.address === "inkdrop-builder")?.conversation_id).toBe(
+      "c_newthread789",
+    );
+
+    // Explicit null clears it back to email-only fallback
+    const cleared = await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder role v2",
+      wakeMode: "email",
+      conversationId: null,
+    });
+    expect(cleared.conversation_id).toBeNull();
+
+    // Empty string also clears it
+    await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder role v2",
+      wakeMode: "email",
+      conversationId: "c_temp1234",
+    });
+    const clearedEmpty = await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder role v2",
+      wakeMode: "email",
+      conversationId: "   ",
+    });
+    expect(clearedEmpty.conversation_id).toBeNull();
+
+    // Invalid characters / too short rejected
+    await expect(
+      registerAgent(db, {
+        address: "inkdrop-builder",
+        description: "Builder role v2",
+        wakeMode: "email",
+        conversationId: "bad id with spaces!",
+      }),
+    ).rejects.toMatchObject({ status: 400 });
   });
 });

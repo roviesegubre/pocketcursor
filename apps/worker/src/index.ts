@@ -143,11 +143,13 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           address?: string;
           description?: string;
           wakeMode?: WakeMode;
+          conversationId?: string | null;
         };
         const entry = await registerAgent(db, {
           address: body.address ?? "",
           description: body.description ?? "",
           wakeMode: body.wakeMode,
+          ...(body.conversationId !== undefined ? { conversationId: body.conversationId } : {}),
         });
         return Response.json(entry);
       } catch (err) {
