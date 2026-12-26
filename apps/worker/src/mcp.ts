@@ -21,6 +21,7 @@ import {
   reviewAgentTask,
   runAgentBusMaintenance,
   updateAgentGroup,
+  wakeAgentRoles,
 } from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode } from "./agent-mode";
 import { runWorkersAiScout } from "./scout";
@@ -399,16 +400,22 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_complete_task",
-    "Mark a claimed Agent Bus task as 'done' (or 'pending_review' if review-gated) or 'needs_human' with a concise result summary. Automatically unblocks and wakes any dependent child tasks once 'done'.",
+    "Mark a claimed Agent Bus task as 'done' (or 'pending_review' if review-gated) or 'needs_human' with a concise result summary. Automatically unblocks dependent child tasks, auto-wakes reviewers/requesters on pending_review/standalone completion/needs_human, and wakes any extra roles listed in notifyAddresses.",
     {
       taskId: z.string().min(1),
       resultSummary: z.string().min(1),
       resultJson: z.record(z.string(), z.unknown()).optional(),
       status: z.enum(["done", "needs_human"]).default("done"),
+      notifyAddresses: z.array(z.string().min(2).max(40)).optional(),
+      wake: z.boolean().optional(),
     },
-    async ({ taskId, resultSummary, resultJson, status }) => {
+    async ({ taskId, resultSummary, resultJson, status, notifyAddresses, wake }) => {
       const db = requireBusDb(env);
-      const updated = await completeAgentTask(db, { taskId, resultSummary, resultJson, status }, env);
+      const updated = await completeAgentTask(
+        db,
+        { taskId, resultSummary, resultJson, status, notifyAddresses, wake },
+        env,
+      );
       return toPlainTextResult(JSON.stringify(updated, null, 2));
     },
   );
@@ -577,6 +584,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       verdict: z.enum(["approve", "request_changes", "block", "abstain"]).optional(),
       notes: z.string().min(1),
       wake: z.boolean().optional(),
+      notifyAddresses: z.array(z.string().min(2).max(40)).optional(),
     },
     async (args) => {
       const db = requireBusDb(env);
@@ -633,6 +641,24 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
     async () => {
       const db = requireBusDb(env);
       const result = await runAgentBusMaintenance(db, env);
+      return toPlainTextResult(JSON.stringify(result, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_wake",
+    "Send a wake ping to any one or more registered agent roles on a thread (and optional taskId) without creating duplicate tasks. Respects per-role wake cooldown unless force=true.",
+    {
+      toAddresses: z.array(z.string().min(2).max(40)).min(1),
+      threadId: z.string().min(1),
+      taskId: z.string().min(1).optional(),
+      fromAddress: z.string().min(2).max(40).optional(),
+      reason: z.string().min(1).optional(),
+      force: z.boolean().optional(),
+    },
+    async (args) => {
+      const db = requireBusDb(env);
+      const result = await wakeAgentRoles(db, env, args);
       return toPlainTextResult(JSON.stringify(result, null, 2));
     },
   );

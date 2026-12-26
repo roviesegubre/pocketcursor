@@ -29,6 +29,7 @@ import {
   reviewAgentTask,
   runAgentBusMaintenance,
   updateAgentGroup,
+  wakeAgentRoles,
   type AgentDirectoryEntry,
   type AgentGroupArtifactRow,
   type AgentGroupMemberRow,
@@ -620,6 +621,12 @@ export function createMockBusDb(): D1Database {
         if (normalized.includes("FROM agent_tasks WHERE status = 'pending' AND wake_deferred = 1")) {
           const results = [...tasks.values()].filter(
             (t) => t.status === "pending" && t.wake_deferred === 1,
+          );
+          return { results: results as T[] };
+        }
+        if (normalized.includes("FROM agent_tasks WHERE status = 'pending_review' AND wake_deferred = 1")) {
+          const results = [...tasks.values()].filter(
+            (t) => t.status === "pending_review" && t.wake_deferred === 1,
           );
           return { results: results as T[] };
         }
@@ -1232,7 +1239,9 @@ describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
     expect(submitted.status).toBe("pending_review");
     expect(submitted.awaitingReview).toBe(true);
     expect(submitted.unblockedDependents).toHaveLength(0);
-    expect(pinged).toEqual([]);
+    // Auto-wakes the requester/reviewer (architect) for review, without waking downstream qa yet
+    expect(pinged).toEqual(["architect"]);
+    pinged.length = 0;
 
     // Self-approval blocked (403)
     await expect(
@@ -1291,7 +1300,7 @@ describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
     expect(approved.task.reviewed_by).toBe("qa-lead");
     expect(approved.unblockedDependents).toHaveLength(1);
     expect(approved.unblockedDependents[0]?.toAddress).toBe("deployer");
-    expect(pinged).toEqual(["builder", "deployer"]);
+    expect(pinged).toEqual(["builder", "architect", "deployer"]);
   });
 });
 
@@ -1863,5 +1872,71 @@ describe("Agent Bus v2 Upgrades (6 architectural improvements)", () => {
     );
     expect(roleCard.name).toContain("pocketcursor-architect");
     expect(roleCard.skills[0]?.tags).toContain("wake:email");
+  });
+
+  it("7. auto-wakes requester on pending_review/standalone done and wakes arbitrary roles via notifyAddresses and wakeAgentRoles", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, { address: "builder", description: "Builder", wakeMode: "email" });
+    await registerAgent(db, { address: "finance", description: "Finance", wakeMode: "email" });
+    await registerAgent(db, { address: "qa-ops", description: "QA Ops", wakeMode: "email" });
+
+    const woken: Array<{ to: string; taskId: string | null }> = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const parsed = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        to?: string;
+        taskId?: string | null;
+      };
+      woken.push({ to: parsed.to ?? "", taskId: parsed.taskId ?? null });
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const fakeEnv = {
+      BUS_WAKE_WEBHOOK_URL: "https://script.google.com/macros/s/fake/exec",
+      BUS_WAKE_WEBHOOK_SECRET: "secret",
+    } as unknown as Env;
+
+    // Review-gated task: completing automatically wakes builder AND explicit notifyAddresses (qa-ops)
+    const revTask = await postAgentMessage(db, {
+      fromAddress: "builder",
+      toAddress: "finance",
+      title: "Pricing review",
+      body: "Verify pricing",
+      requiresReview: true,
+      wake: false,
+    });
+    const completedRev = await completeAgentTask(
+      db,
+      {
+        taskId: revTask.taskId ?? "",
+        resultSummary: "Pricing verified, awaiting sign-off",
+        notifyAddresses: ["qa-ops"],
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(completedRev.status).toBe("pending_review");
+    expect(completedRev.notified.map((n) => n.toAddress)).toEqual(["builder", "qa-ops"]);
+    expect(woken.map((w) => w.to)).toEqual(["builder", "qa-ops"]);
+
+    // Universal wakeAgentRoles wakes any arbitrary roles on demand without creating tasks
+    woken.length = 0;
+    const directWake = await wakeAgentRoles(
+      db,
+      fakeEnv,
+      {
+        toAddresses: ["finance", "qa-ops"],
+        fromAddress: "builder",
+        threadId: revTask.threadId,
+        taskId: revTask.taskId,
+        reason: "urgent_sync",
+        force: true,
+      },
+      mockFetch,
+    );
+    expect(directWake.results).toHaveLength(2);
+    expect(directWake.results.every((r) => r.wake.sent)).toBe(true);
+    expect(woken.map((w) => w.to)).toEqual(["finance", "qa-ops"]);
   });
 });

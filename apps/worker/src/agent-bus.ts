@@ -926,6 +926,113 @@ export async function maybeNotifyCoordinatorOnWaveComplete(
   };
 }
 
+export interface NotificationWakeResult {
+  toAddress: string;
+  reason: string;
+  wake: WakePingResult;
+}
+
+async function resolveAutoNotifyTarget(
+  db: D1Database,
+  task: AgentTaskRow,
+): Promise<string | null> {
+  if (task.from_address && task.from_address !== "human" && task.from_address !== task.to_address) {
+    return task.from_address;
+  }
+  if (task.thread_id.startsWith("group-")) {
+    const group = await db
+      .prepare("SELECT * FROM agent_groups WHERE thread_id = ?")
+      .bind(task.thread_id)
+      .first<AgentGroupRow>();
+    if (
+      group?.coordinator_address &&
+      group.coordinator_address !== "human" &&
+      group.coordinator_address !== task.to_address
+    ) {
+      return group.coordinator_address;
+    }
+  }
+  return null;
+}
+
+export async function wakeAgentRoles(
+  db: D1Database,
+  env: Env,
+  input: {
+    toAddresses: string[];
+    fromAddress?: string;
+    threadId: string;
+    taskId?: string | null;
+    reason?: string;
+    force?: boolean;
+  },
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+): Promise<{
+  threadId: string;
+  taskId: string | null;
+  reason: string;
+  results: NotificationWakeResult[];
+}> {
+  const threadId = input.threadId.trim();
+  if (!threadId) {
+    throw new AgentBusError("threadId is required.", 400);
+  }
+  const fromAddress = input.fromAddress?.trim() ? normalizeAddress(input.fromAddress) : "human";
+  const reason = input.reason?.trim() || "manual_wake";
+  const taskId = input.taskId?.trim() || null;
+
+  const uniqueTargets = [...new Set(input.toAddresses.map((a) => normalizeAddress(a)))].filter(
+    (addr) => addr !== "human",
+  );
+  if (uniqueTargets.length === 0) {
+    throw new AgentBusError("At least one non-human target address is required in toAddresses.", 400);
+  }
+
+  let hopCount = 1;
+  let maxHops = DEFAULT_MAX_HOPS;
+  let waveId: string | null = null;
+  let taskStatus: AgentTaskStatus | null = null;
+  if (taskId) {
+    const task = await db
+      .prepare("SELECT * FROM agent_tasks WHERE id = ?")
+      .bind(taskId)
+      .first<AgentTaskRow>();
+    if (task) {
+      hopCount = task.hop_count;
+      maxHops = task.max_hops;
+      waveId = task.wave_id ?? null;
+      taskStatus = task.status;
+    }
+  }
+
+  const results: NotificationWakeResult[] = [];
+  for (const toAddress of uniqueTargets) {
+    const wake = await maybeSendBusWakePing(
+      env,
+      {
+        threadId,
+        taskId,
+        fromAddress,
+        toAddress,
+        hopCount,
+        maxHops,
+        hopLimitReached: false,
+        hopWarning: null,
+        isWake: true,
+        waveId,
+        shouldWake: true,
+        triggerTag: buildTriggerTag(toAddress),
+        taskStatus,
+      },
+      fetchImpl,
+      { db, force: input.force },
+    );
+    results.push({ toAddress, reason, wake });
+  }
+
+  return { threadId, taskId, reason, results };
+}
+
 export async function completeAgentTask(
   db: D1Database,
   input: {
@@ -933,6 +1040,8 @@ export async function completeAgentTask(
     resultSummary: string;
     resultJson?: Record<string, unknown>;
     status?: "done" | "needs_human";
+    notifyAddresses?: string[];
+    wake?: boolean;
   },
   env?: Env,
   fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
@@ -941,6 +1050,7 @@ export async function completeAgentTask(
     awaitingReview: boolean;
     unblockedDependents: UnblockedDependentResult[];
     waveCompleted: WaveCompleteNotification | null;
+    notified: NotificationWakeResult[];
   }
 > {
   const requestedStatus = input.status ?? "done";
@@ -1007,11 +1117,65 @@ export async function completeAgentTask(
       ? await maybeNotifyCoordinatorOnWaveComplete(db, row, env, fetchImpl)
       : null;
 
+  const notified: NotificationWakeResult[] = [];
+  const shouldSendWakes = input.wake ?? true;
+  if (shouldSendWakes && env) {
+    const targets = new Map<string, string>(); // address -> reason
+
+    if (awaitingReview) {
+      const reviewerTarget = await resolveAutoNotifyTarget(db, row);
+      if (reviewerTarget) targets.set(reviewerTarget, "pending_review");
+    } else if (effectiveStatus === "needs_human") {
+      const escalateTarget = await resolveAutoNotifyTarget(db, row);
+      if (escalateTarget) targets.set(escalateTarget, "needs_human");
+    } else if (
+      effectiveStatus === "done" &&
+      unblockedDependents.length === 0 &&
+      !waveCompleted &&
+      !row.wave_id
+    ) {
+      const requesterTarget = await resolveAutoNotifyTarget(db, row);
+      if (requesterTarget) targets.set(requesterTarget, "task_completed");
+    }
+
+    for (const rawAddr of input.notifyAddresses ?? []) {
+      const addr = normalizeAddress(rawAddr);
+      if (addr !== "human" && addr !== row.to_address && !targets.has(addr)) {
+        targets.set(addr, "explicit_notify");
+      }
+    }
+
+    for (const [toAddress, reason] of targets.entries()) {
+      const wake = await maybeSendBusWakePing(
+        env,
+        {
+          threadId: row.thread_id,
+          taskId: row.id,
+          fromAddress: row.to_address,
+          toAddress,
+          hopCount: row.hop_count,
+          maxHops: row.max_hops,
+          hopLimitReached: false,
+          hopWarning: null,
+          isWake: true,
+          waveId: row.wave_id ?? null,
+          shouldWake: true,
+          triggerTag: buildTriggerTag(toAddress),
+          taskStatus: effectiveStatus,
+        },
+        fetchImpl,
+        { db },
+      );
+      notified.push({ toAddress, reason, wake });
+    }
+  }
+
   return {
     ...row,
     awaitingReview,
     unblockedDependents,
     waveCompleted,
+    notified,
   };
 }
 
@@ -1023,6 +1187,7 @@ export interface ReviewTaskResult {
   unblockedDependents: UnblockedDependentResult[];
   waveCompleted?: WaveCompleteNotification | null;
   wake?: WakePingResult;
+  notified?: NotificationWakeResult[];
 }
 
 export async function reviewAgentTask(
@@ -1034,6 +1199,7 @@ export async function reviewAgentTask(
     verdict?: ReviewVerdict;
     notes: string;
     wake?: boolean;
+    notifyAddresses?: string[];
   },
   env?: Env,
   fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
@@ -1128,6 +1294,27 @@ export async function reviewAgentTask(
 
     const unblockedDependents = await unblockAndWakeDependents(db, task.id, env, fetchImpl);
     const waveCompleted = await maybeNotifyCoordinatorOnWaveComplete(db, updated, env, fetchImpl);
+    const notified: NotificationWakeResult[] = [];
+    if ((input.wake ?? true) && env && (input.notifyAddresses?.length ?? 0) > 0) {
+      const targets = input.notifyAddresses!
+        .map((a) => normalizeAddress(a))
+        .filter((a) => a !== reviewerAddress && a !== "human");
+      if (targets.length > 0) {
+        const extra = await wakeAgentRoles(
+          db,
+          env,
+          {
+            toAddresses: targets,
+            fromAddress: reviewerAddress,
+            threadId: updated.thread_id,
+            taskId: updated.id,
+            reason: "review_approved",
+          },
+          fetchImpl,
+        );
+        notified.push(...extra.results);
+      }
+    }
     return {
       task: updated,
       decision,
@@ -1135,6 +1322,7 @@ export async function reviewAgentTask(
       reviewedBy: reviewerAddress,
       unblockedDependents,
       waveCompleted,
+      ...(notified.length > 0 ? { notified } : {}),
     };
   }
 
@@ -1167,12 +1355,45 @@ export async function reviewAgentTask(
     if (!updated) {
       throw new AgentBusError(`Task '${task.id}' not found after review update.`, 404);
     }
+    const notified: NotificationWakeResult[] = [];
+    if ((input.wake ?? true) && env) {
+      const blockTargets = new Set<string>();
+      if (verdict === "block") {
+        if (updated.to_address !== reviewerAddress && updated.to_address !== "human") {
+          blockTargets.add(updated.to_address);
+        }
+        if (updated.from_address !== reviewerAddress && updated.from_address !== "human") {
+          blockTargets.add(updated.from_address);
+        }
+      }
+      for (const a of input.notifyAddresses ?? []) {
+        const clean = normalizeAddress(a);
+        if (clean !== reviewerAddress && clean !== "human") blockTargets.add(clean);
+      }
+      if (blockTargets.size > 0) {
+        const woke = await wakeAgentRoles(
+          db,
+          env,
+          {
+            toAddresses: [...blockTargets],
+            fromAddress: reviewerAddress,
+            threadId: updated.thread_id,
+            taskId: updated.id,
+            reason: `review_${verdict}`,
+          },
+          fetchImpl,
+        );
+        notified.push(...woke.results);
+      }
+    }
+
     return {
       task: updated,
       decision,
       verdict,
       reviewedBy: reviewerAddress,
       unblockedDependents: [],
+      ...(notified.length > 0 ? { notified } : {}),
     };
   }
 
@@ -1229,6 +1450,28 @@ export async function reviewAgentTask(
         )
       : { sent: false, reason: shouldWakeAssignee ? "webhook_not_configured" : "wake_disabled" };
 
+  const notified: NotificationWakeResult[] = [];
+  if ((input.wake ?? true) && env && (input.notifyAddresses?.length ?? 0) > 0) {
+    const extraTargets = input.notifyAddresses!
+      .map((a) => normalizeAddress(a))
+      .filter((a) => a !== reviewerAddress && a !== updated.to_address && a !== "human");
+    if (extraTargets.length > 0) {
+      const extra = await wakeAgentRoles(
+        db,
+        env,
+        {
+          toAddresses: extraTargets,
+          fromAddress: reviewerAddress,
+          threadId: updated.thread_id,
+          taskId: updated.id,
+          reason: "review_request_changes",
+        },
+        fetchImpl,
+      );
+      notified.push(...extra.results);
+    }
+  }
+
   return {
     task: updated,
     decision,
@@ -1236,6 +1479,7 @@ export async function reviewAgentTask(
     reviewedBy: reviewerAddress,
     unblockedDependents: [],
     wake,
+    ...(notified.length > 0 ? { notified } : {}),
   };
 }
 
@@ -2589,6 +2833,56 @@ export async function runAgentBusMaintenance(
           .bind(task.to_address)
           .run();
         deferredWakesSent.push({ taskId: task.id, toAddress: task.to_address, wake });
+      }
+    }
+  } catch {
+    // Ignore before migration 0007.
+  }
+
+  // 2b. Auto-send deferred review wakes for pending_review tasks once reviewer/requester cooldown clears.
+  try {
+    const deferredReviewRes = await db
+      .prepare(
+        "SELECT * FROM agent_tasks WHERE status = 'pending_review' AND wake_deferred = 1 ORDER BY created_at ASC",
+      )
+      .all<AgentTaskRow>();
+
+    const seenReviewers = new Set<string>();
+    for (const task of deferredReviewRes.results) {
+      const target = await resolveAutoNotifyTarget(db, task);
+      if (!target || seenReviewers.has(target)) continue;
+      seenReviewers.add(target);
+
+      const cooldown = await getAgentWakeCooldown(db, target, nowMs);
+      if (cooldown.inCooldown) continue;
+
+      const wake = await maybeSendBusWakePing(
+        env,
+        {
+          threadId: task.thread_id,
+          taskId: task.id,
+          fromAddress: task.to_address,
+          toAddress: target,
+          hopCount: task.hop_count,
+          maxHops: task.max_hops,
+          hopLimitReached: false,
+          hopWarning: null,
+          isWake: true,
+          waveId: task.wave_id ?? null,
+          shouldWake: true,
+          triggerTag: buildTriggerTag(target),
+          taskStatus: "pending_review",
+        },
+        fetchImpl,
+        { db, nowMs },
+      );
+
+      if (wake.sent) {
+        await db
+          .prepare("UPDATE agent_tasks SET wake_deferred = 0 WHERE id = ?")
+          .bind(task.id)
+          .run();
+        deferredWakesSent.push({ taskId: task.id, toAddress: target, wake });
       }
     }
   } catch {
