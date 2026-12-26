@@ -7,6 +7,7 @@ import {
   completeAgentTask,
   createAgentGroup,
   getAgentGroup,
+  getReviewPacket,
   getWaveStatus,
   repingAgentWave,
   listAgentDirectory,
@@ -18,6 +19,7 @@ import {
   registerAgent,
   requireBusDb,
   reviewAgentTask,
+  runAgentBusMaintenance,
   updateAgentGroup,
 } from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode } from "./agent-mode";
@@ -313,6 +315,15 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   // --- Agent Bus (D1 Mailbox + Directory) & Read-Only Workers AI Scout ---
 
+  const sopTemplateSchema = z.enum(["pr-audit", "executive-vote", "research-synthesis"]);
+  const taskContractSchema = z.object({
+    objective: z.string().min(1).optional(),
+    outputSchema: z.record(z.string(), z.unknown()).optional(),
+    boundaries: z.array(z.string().min(1)).optional(),
+    definitionOfDone: z.array(z.string().min(1)).optional(),
+    sopTemplate: sopTemplateSchema.optional(),
+  });
+
   server.tool(
     "agent_register",
     "Register or update an agent role address in PocketCursor's D1 Agent Directory so other chats/tasks can discover and message it.",
@@ -351,6 +362,9 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       maxHops: z.number().int().min(1).max(25).optional(),
       waveId: z.string().min(1).optional(),
       dependsOn: z.string().optional(),
+      dependsOnIds: z.array(z.string().min(1)).optional(),
+      contract: taskContractSchema.optional(),
+      sopTemplate: sopTemplateSchema.optional(),
       createTask: z.boolean().default(true),
       requiresReview: z.boolean().optional(),
       wake: z.boolean().optional(),
@@ -374,10 +388,11 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       claimedBy: z.string().min(2).max(40),
       taskId: z.string().optional(),
       toAddress: z.string().min(2).max(40).optional(),
+      leaseTtlSec: z.number().int().min(60).max(86400).optional(),
     },
-    async ({ claimedBy, taskId, toAddress }) => {
+    async ({ claimedBy, taskId, toAddress, leaseTtlSec }) => {
       const db = requireBusDb(env);
-      const result = await claimAgentTask(db, { claimedBy, taskId, toAddress });
+      const result = await claimAgentTask(db, { claimedBy, taskId, toAddress, leaseTtlSec });
       return toPlainTextResult(JSON.stringify(result, null, 2));
     },
   );
@@ -388,25 +403,29 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
     {
       taskId: z.string().min(1),
       resultSummary: z.string().min(1),
+      resultJson: z.record(z.string(), z.unknown()).optional(),
       status: z.enum(["done", "needs_human"]).default("done"),
     },
-    async ({ taskId, resultSummary, status }) => {
+    async ({ taskId, resultSummary, resultJson, status }) => {
       const db = requireBusDb(env);
-      const updated = await completeAgentTask(db, { taskId, resultSummary, status }, env);
+      const updated = await completeAgentTask(db, { taskId, resultSummary, resultJson, status }, env);
       return toPlainTextResult(JSON.stringify(updated, null, 2));
     },
   );
 
   server.tool(
     "agent_read_thread",
-    "Read the full ordered message history and task states for an Agent Bus thread in D1. Optionally filter to a single waveId.",
+    "Read the ordered message history and task states for an Agent Bus thread in D1. Supports waveId filtering, compact deduplicated mode (wavePrompts + pinnedArtifacts), and cursor/limit pagination.",
     {
       threadId: z.string().min(1),
       waveId: z.string().min(1).optional(),
+      compact: z.boolean().optional(),
+      limit: z.number().int().min(1).max(200).optional(),
+      cursor: z.number().int().min(0).optional(),
     },
-    async ({ threadId, waveId }) => {
+    async ({ threadId, waveId, compact, limit, cursor }) => {
       const db = requireBusDb(env);
-      const thread = await readAgentThread(db, threadId, waveId);
+      const thread = await readAgentThread(db, threadId, waveId, { compact, limit, cursor });
       return toPlainTextResult(JSON.stringify(thread, null, 2));
     },
   );
@@ -512,6 +531,9 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       requiresReview: z.boolean().optional(),
       wake: z.boolean().optional(),
       dependsOn: z.string().optional(),
+      dependsOnIds: z.array(z.string().min(1)).optional(),
+      contract: taskContractSchema.optional(),
+      sopTemplate: sopTemplateSchema.optional(),
       repo: z.string().min(1).optional(),
       branch: z.string().min(1).optional(),
       prNumber: z.number().int().positive().optional(),
@@ -535,6 +557,8 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       uri: z.string().min(1),
       summary: z.string().optional(),
       pinnedBy: z.string().min(2).max(40),
+      expectedVersion: z.number().int().min(1).optional(),
+      ownerAddress: z.string().min(2).max(40).optional(),
     },
     async (args) => {
       const db = requireBusDb(env);
@@ -545,11 +569,12 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_review_task",
-    "Approve or request changes on a 'pending_review' Agent Bus task. Role-gated so only a group 'lead', 'reviewer', or 'human' (and never the assignee itself) can sign off. Approving marks the task 'done' and auto-wakes dependent child tasks.",
+    "Review a 'pending_review' Agent Bus task with verdict 'approve', 'request_changes', 'block' (escalates to needs_human), or 'abstain'. Role-gated so only a group 'lead', 'reviewer', or 'human' (and never the assignee itself) can sign off.",
     {
       taskId: z.string().min(1),
       reviewerAddress: z.string().min(2).max(40),
-      decision: z.enum(["approve", "request_changes"]),
+      decision: z.enum(["approve", "request_changes"]).optional(),
+      verdict: z.enum(["approve", "request_changes", "block", "abstain"]).optional(),
       notes: z.string().min(1),
       wake: z.boolean().optional(),
     },
@@ -584,6 +609,30 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
     async (args) => {
       const db = requireBusDb(env);
       const result = await repingAgentWave(db, env, args);
+      return toPlainTextResult(JSON.stringify(result, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_get_review_packet",
+    "Fetch an isolated, token-minimal verifier packet for a task (task metadata, contract, result, group goal, and pinned artifacts—without noisy thread chatter).",
+    {
+      taskId: z.string().min(1),
+    },
+    async ({ taskId }) => {
+      const db = requireBusDb(env);
+      const packet = await getReviewPacket(db, taskId);
+      return toPlainTextResult(JSON.stringify(packet, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_run_maintenance",
+    "Run Agent Bus v2 maintenance on demand: re-queue expired in_progress task leases and send deferred wake pings once role cooldowns have cleared.",
+    {},
+    async () => {
+      const db = requireBusDb(env);
+      const result = await runAgentBusMaintenance(db, env);
       return toPlainTextResult(JSON.stringify(result, null, 2));
     },
   );
