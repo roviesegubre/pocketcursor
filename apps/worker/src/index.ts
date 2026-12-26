@@ -6,6 +6,7 @@ import {
   getAgentBusOverview,
   getAgentGroup,
   getWaveStatus,
+  repingAgentWave,
   listAgentGroups,
   listGroupArtifacts,
   maybeSendBusWakePing,
@@ -338,6 +339,28 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           return Response.json({ error: err.message }, { status: err.status });
         }
         return Response.json({ error: "Wave status lookup failed" }, { status: 500 });
+      }
+    }
+
+    const waveRepingMatch = url.pathname.match(/^\/api\/bus\/waves\/([a-z0-9._-]+)\/reping$/i);
+    if (request.method === "POST" && waveRepingMatch && waveRepingMatch[1]) {
+      try {
+        const db = requireBusDb(env);
+        const body = (await request.json().catch(() => ({}))) as {
+          onlyPending?: boolean;
+          force?: boolean;
+        };
+        const result = await repingAgentWave(db, env, {
+          waveId: waveRepingMatch[1],
+          onlyPending: body.onlyPending,
+          force: body.force,
+        });
+        return Response.json(result);
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Wave re-ping failed" }, { status: 500 });
       }
     }
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import type { Env } from "../src/env";
 import {
   AgentBusError,
   GROUP_DEFAULT_MAX_HOPS,
@@ -13,6 +14,7 @@ import {
   createAgentGroup,
   getAgentGroup,
   getWaveStatus,
+  repingAgentWave,
   listAgentDirectory,
   listAgentGroups,
   maybeSendBusWakePing,
@@ -50,6 +52,15 @@ export function createMockBusDb(): D1Database {
         return makeStatement(sql, args);
       },
       async run() {
+        if (normalized.startsWith("UPDATE agent_directory SET last_woken_at")) {
+          const [address] = params as [string];
+          const existing = directory.get(address);
+          if (existing) {
+            existing.last_woken_at = new Date().toISOString();
+            directory.set(address, existing);
+          }
+          return { meta: { changes: existing ? 1 : 0 } };
+        }
         if (normalized.startsWith("INSERT INTO agent_directory")) {
           const [address, description, wake_mode, trigger_tag] = params as [
             string,
@@ -375,9 +386,28 @@ export function createMockBusDb(): D1Database {
           const [group_id, artifact_key] = params as [string, string];
           return (groupArtifacts.get(`${group_id}:${artifact_key}`) ?? null) as T | null;
         }
+        if (normalized.includes("FROM agent_directory WHERE address = ?")) {
+          const [address] = params as [string];
+          const entry = directory.get(address) ?? null;
+          return entry as T | null;
+        }
         throw new Error(`Unhandled first SQL: ${normalized}`);
       },
       async all<T>() {
+        if (normalized.includes("FROM agent_tasks WHERE wave_id = ? AND status = 'pending'")) {
+          const [waveId] = params as [string];
+          const results = [...tasks.values()].filter(
+            (t) => t.wave_id === waveId && t.status === "pending",
+          );
+          return { results: results as T[] };
+        }
+        if (normalized.includes("FROM agent_tasks WHERE wave_id = ? AND status IN ('pending', 'in_progress')")) {
+          const [waveId] = params as [string];
+          const results = [...tasks.values()].filter(
+            (t) => t.wave_id === waveId && (t.status === "pending" || t.status === "in_progress"),
+          );
+          return { results: results as T[] };
+        }
         if (normalized.includes("FROM agent_directory ORDER BY address ASC")) {
           const results = [...directory.values()].sort((a, b) =>
             a.address.localeCompare(b.address),
@@ -578,13 +608,14 @@ describe("Agent Bus address & hop guardrails", () => {
     expect(wrongRoleClaim.claimed).toBe(false);
     expect(wrongRoleClaim.reason).toContain("addressed to 'coder'");
 
-    // Second worker for the same role cannot double-claim an already in-progress task
+    // Same role re-claiming its own in-progress task is idempotent
     const duplicateClaim = await claimAgentTask(db, {
       claimedBy: "coder",
       taskId: first.taskId ?? undefined,
     });
-    expect(duplicateClaim.claimed).toBe(false);
-    expect(duplicateClaim.reason).toContain("already 'in_progress'");
+    expect(duplicateClaim.claimed).toBe(true);
+    expect(duplicateClaim.idempotent).toBe(true);
+    expect(duplicateClaim.task?.id).toBe(first.taskId);
 
     await completeAgentTask(db, {
       taskId: first.taskId!,
@@ -1273,5 +1304,99 @@ describe("Grouped Agent Bus Field Review Fixes (Waves, Quorum & Silent Hops)", (
     const filteredGroup = await getAgentGroup(db, "vote-corp", "wave-4-vote");
     expect(filteredGroup?.tasks).toHaveLength(3);
     expect(filteredGroup?.artifacts).toHaveLength(1);
+  });
+
+  it("makes agent_claim_task idempotent for same-role re-claims on in_progress tasks", async () => {
+    const db = createMockBusDb();
+    const posted = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "qa",
+      title: "Audit PR",
+      body: "Check tests",
+    });
+
+    const first = await claimAgentTask(db, { claimedBy: "qa", taskId: posted.taskId! });
+    expect(first.claimed).toBe(true);
+    expect(first.idempotent).toBeUndefined();
+
+    const retry = await claimAgentTask(db, { claimedBy: "qa", taskId: posted.taskId! });
+    expect(retry.claimed).toBe(true);
+    expect(retry.idempotent).toBe(true);
+    expect(retry.task?.id).toBe(posted.taskId);
+  });
+
+  it("defers wake pings inside role cooldown and supports repingAgentWave", async () => {
+    const db = createMockBusDb();
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      sentPayloads.push(JSON.parse(typeof init?.body === "string" ? init.body : "{}"));
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const env = {
+      COCKPIT_DB: db,
+      BUS_WAKE_WEBHOOK_URL: "https://example.com/wake",
+      BUS_WAKE_WEBHOOK_SECRET: "test-secret",
+    } as unknown as Env;
+
+    await registerAgent(db, { address: "lead", description: "Lead", wakeMode: "email" });
+    await registerAgent(db, { address: "eng", description: "Eng", wakeMode: "email" });
+    await createAgentGroup(db, {
+      id: "cool-group",
+      name: "Cool Group",
+      goal: "Test cooldown",
+      coordinatorAddress: "lead",
+      members: [
+        { address: "lead", roleInGroup: "lead" },
+        { address: "eng", roleInGroup: "member" },
+      ],
+      maxHops: 20,
+    });
+
+    // Wave 1 sends and sets last_woken_at
+    const w1 = await broadcastToAgentGroup(
+      db,
+      env,
+      { groupId: "cool-group", fromAddress: "lead", waveId: "w-1", body: "First wave" },
+      mockFetch,
+    );
+    expect(w1.deliveries[0]?.wake.sent).toBe(true);
+    expect(sentPayloads).toHaveLength(1);
+
+    // Wave 2 immediately inside 15-min cooldown inserts D1 task but defers wake ping
+    const w2 = await broadcastToAgentGroup(
+      db,
+      env,
+      { groupId: "cool-group", fromAddress: "lead", waveId: "w-2", body: "Second wave" },
+      mockFetch,
+    );
+    expect(w2.deliveries[0]?.posted.taskId).toBeTruthy();
+    expect(w2.deliveries[0]?.wake.sent).toBe(false);
+    expect(w2.deliveries[0]?.wake.wakeDeferred).toBe(true);
+    expect(w2.deliveries[0]?.wake.nextEligibleWakeAt).toBeTruthy();
+    expect(sentPayloads).toHaveLength(1);
+
+    // getWaveStatus surfaces cooldownRoles
+    const status = await getWaveStatus(db, "w-2");
+    expect(status.cooldownRoles.map((r) => r.address)).toContain("eng");
+
+    // repingAgentWave respects cooldown by default
+    const repingDeferred = await repingAgentWave(db, env, { waveId: "w-2" }, mockFetch);
+    expect(repingDeferred.attempted).toBe(1);
+    expect(repingDeferred.sentCount).toBe(0);
+    expect(repingDeferred.deferredCount).toBe(1);
+
+    // repingAgentWave with force=true sends immediately without creating duplicate tasks
+    const repingForced = await repingAgentWave(
+      db,
+      env,
+      { waveId: "w-2", force: true },
+      mockFetch,
+    );
+    expect(repingForced.sentCount).toBe(1);
+    expect(sentPayloads).toHaveLength(2);
+    expect((await getWaveStatus(db, "w-2")).totalTasks).toBe(1);
   });
 });
