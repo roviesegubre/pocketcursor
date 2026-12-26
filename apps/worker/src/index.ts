@@ -21,6 +21,7 @@ import {
   reviewAgentTask,
   runAgentBusMaintenance,
   updateAgentGroup,
+  wakeAgentRoles,
   type AgentGroupStatus,
   type GroupArtifactKind,
   type GroupMemberRole,
@@ -400,6 +401,7 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           verdict?: ReviewVerdict;
           notes?: string;
           wake?: boolean;
+          notifyAddresses?: string[];
         };
         const result = await reviewAgentTask(
           db,
@@ -410,6 +412,7 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             verdict: body.verdict,
             notes: body.notes ?? "",
             wake: body.wake,
+            notifyAddresses: body.notifyAddresses,
           },
           env,
         );
@@ -435,6 +438,34 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           return Response.json({ error: err.message }, { status: err.status });
         }
         return Response.json({ error: "Review packet lookup failed" }, { status: 500 });
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/bus/wake") {
+      try {
+        const db = requireBusDb(env);
+        const body = (await request.json()) as {
+          toAddresses?: string[];
+          threadId?: string;
+          taskId?: string;
+          fromAddress?: string;
+          reason?: string;
+          force?: boolean;
+        };
+        const result = await wakeAgentRoles(db, env, {
+          toAddresses: body.toAddresses ?? [],
+          threadId: body.threadId ?? "",
+          taskId: body.taskId,
+          fromAddress: body.fromAddress,
+          reason: body.reason,
+          force: body.force,
+        });
+        return Response.json(result);
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Agent wake failed" }, { status: 500 });
       }
     }
 
