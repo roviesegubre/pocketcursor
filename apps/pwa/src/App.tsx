@@ -9,6 +9,8 @@ interface BusAgent {
   description: string;
   wake_mode: string;
   trigger_tag: string;
+  last_woken_at?: string | null;
+  wake_cooldown_sec?: number;
 }
 
 interface BusTask {
@@ -20,6 +22,7 @@ interface BusTask {
   status: string;
   hop_count: number;
   max_hops: number;
+  wave_id?: string | null;
   result_summary: string | null;
 }
 
@@ -179,6 +182,37 @@ export function App() {
       void refreshBus();
     }
   }, [tab]);
+
+  const pendingWaveIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const t of busTasks) {
+      if (t.status === "pending" && t.wave_id) ids.add(t.wave_id);
+    }
+    return [...ids];
+  }, [busTasks]);
+
+  async function repingWave(waveId: string) {
+    setBusStatus(`Re-pinging ${waveId}...`);
+    try {
+      const res = await fetch(`/api/bus/waves/${encodeURIComponent(waveId)}/reping`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ onlyPending: true }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        setBusStatus(err.error ?? "Failed to re-ping wave.");
+        return;
+      }
+      const data = (await res.json()) as { sentCount?: number; deferredCount?: number; attempted?: number };
+      setBusStatus(
+        `Wave ${waveId}: sent ${data.sentCount ?? 0}, deferred ${data.deferredCount ?? 0} of ${data.attempted ?? 0}.`,
+      );
+      await refreshBus();
+    } catch {
+      setBusStatus("Failed to reach Worker.");
+    }
+  }
 
   async function sendBusMessage() {
     if (!busTo.trim() || !busBody.trim()) return;
@@ -410,7 +444,20 @@ export function App() {
             </section>
 
             <section class="card">
-              <h2>Recent Tasks ({busTasks.length})</h2>
+              <div class="bus-item-header">
+                <h2 style={{ margin: 0 }}>Recent Tasks ({busTasks.length})</h2>
+                {pendingWaveIds.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const waveId = pendingWaveIds[0];
+                      if (waveId) void repingWave(waveId);
+                    }}
+                  >
+                    Re-ping pending
+                  </button>
+                )}
+              </div>
               {busTasks.length === 0 ? (
                 <p class="muted">No tasks on the queue yet.</p>
               ) : (

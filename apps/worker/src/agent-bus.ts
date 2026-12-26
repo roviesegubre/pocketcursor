@@ -12,6 +12,7 @@ export type AgentTaskStatus =
 export const DEFAULT_MAX_HOPS = 3;
 export const HARD_MAX_HOPS = 5;
 export const HOP_WARNING_RATIO = 0.8;
+export const DEFAULT_WAKE_COOLDOWN_SEC = 900;
 
 const ADDRESS_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
 
@@ -20,7 +21,97 @@ export interface AgentDirectoryEntry {
   description: string;
   wake_mode: WakeMode;
   trigger_tag: string;
+  last_woken_at?: string | null;
+  wake_cooldown_sec?: number;
   updated_at: string;
+}
+
+export interface WakePingResult {
+  sent: boolean;
+  status?: number;
+  reason?: string;
+  wakeDeferred?: boolean;
+  nextEligibleWakeAt?: string | null;
+  cooldownRemainingSec?: number;
+}
+
+export interface AgentWakeCooldownInfo {
+  address: string;
+  inCooldown: boolean;
+  lastWokenAt: string | null;
+  wakeCooldownSec: number;
+  nextEligibleWakeAt: string | null;
+  cooldownRemainingSec: number;
+}
+
+export function parseSqliteTimestampMs(ts: string | null | undefined): number | null {
+  if (!ts) return null;
+  const trimmed = ts.trim();
+  if (!trimmed) return null;
+  const normalized = trimmed.includes("T") ? trimmed : `${trimmed.replace(" ", "T")}Z`;
+  const parsed = Date.parse(normalized);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+export async function getAgentWakeCooldown(
+  db: D1Database,
+  address: string,
+  nowMs = Date.now(),
+): Promise<AgentWakeCooldownInfo> {
+  const normalized = normalizeAddress(address);
+  const row = await db
+    .prepare("SELECT last_woken_at, wake_cooldown_sec FROM agent_directory WHERE address = ?")
+    .bind(normalized)
+    .first<{ last_woken_at?: string | null; wake_cooldown_sec?: number | null }>();
+
+  const wakeCooldownSec =
+    typeof row?.wake_cooldown_sec === "number" && row.wake_cooldown_sec >= 0
+      ? Math.floor(row.wake_cooldown_sec)
+      : DEFAULT_WAKE_COOLDOWN_SEC;
+  const lastWokenAt = row?.last_woken_at ?? null;
+  const lastWokenMs = parseSqliteTimestampMs(lastWokenAt);
+  if (lastWokenMs === null || wakeCooldownSec === 0) {
+    return {
+      address: normalized,
+      inCooldown: false,
+      lastWokenAt,
+      wakeCooldownSec,
+      nextEligibleWakeAt: null,
+      cooldownRemainingSec: 0,
+    };
+  }
+
+  const nextEligibleMs = lastWokenMs + wakeCooldownSec * 1000;
+  if (nowMs < nextEligibleMs) {
+    return {
+      address: normalized,
+      inCooldown: true,
+      lastWokenAt,
+      wakeCooldownSec,
+      nextEligibleWakeAt: new Date(nextEligibleMs).toISOString(),
+      cooldownRemainingSec: Math.ceil((nextEligibleMs - nowMs) / 1000),
+    };
+  }
+
+  return {
+    address: normalized,
+    inCooldown: false,
+    lastWokenAt,
+    wakeCooldownSec,
+    nextEligibleWakeAt: null,
+    cooldownRemainingSec: 0,
+  };
+}
+
+export async function recordAgentWokenAt(
+  db: D1Database,
+  address: string,
+): Promise<void> {
+  const normalized = normalizeAddress(address);
+  await db
+    .prepare("UPDATE agent_directory SET last_woken_at = datetime('now') WHERE address = ?")
+    .bind(normalized)
+    .run();
 }
 
 export interface AgentTaskRow {
@@ -155,7 +246,7 @@ export async function registerAgent(
 export async function listAgentDirectory(db: D1Database): Promise<AgentDirectoryEntry[]> {
   const res = await db
     .prepare(
-      "SELECT address, description, wake_mode, trigger_tag, updated_at FROM agent_directory ORDER BY address ASC",
+      "SELECT address, description, wake_mode, trigger_tag, last_woken_at, wake_cooldown_sec, updated_at FROM agent_directory ORDER BY address ASC",
     )
     .all<AgentDirectoryEntry>();
   return res.results;
@@ -348,7 +439,7 @@ export async function claimAgentTask(
     taskId?: string;
     toAddress?: string;
   },
-): Promise<{ claimed: boolean; task: AgentTaskRow | null; reason?: string }> {
+): Promise<{ claimed: boolean; idempotent?: boolean; task: AgentTaskRow | null; reason?: string }> {
   const claimedBy = normalizeAddress(input.claimedBy);
 
   let candidate: AgentTaskRow | null = null;
@@ -377,6 +468,13 @@ export async function claimAgentTask(
         claimed: false,
         task: candidate,
         reason: `Task '${candidate.id}' is addressed to '${candidate.to_address}', not '${claimedBy}'.`,
+      };
+    }
+    if (candidate.status === "in_progress" && candidate.claimed_by === claimedBy) {
+      return {
+        claimed: true,
+        idempotent: true,
+        task: candidate,
       };
     }
     if (candidate.status !== "pending" && candidate.status !== "blocked") {
@@ -466,7 +564,7 @@ export interface UnblockedDependentResult {
   toAddress: string;
   fromAddress: string;
   hopCount: number;
-  wake: { sent: boolean; status?: number; reason?: string };
+  wake: WakePingResult;
 }
 
 export async function unblockAndWakeDependents(
@@ -548,7 +646,7 @@ export interface WaveCompleteNotification {
   waveId: string;
   coordinatorAddress: string;
   notified: boolean;
-  wake: { sent: boolean; status?: number; reason?: string };
+  wake: WakePingResult;
 }
 
 export async function maybeNotifyCoordinatorOnWaveComplete(
@@ -694,7 +792,7 @@ export interface ReviewTaskResult {
   reviewedBy: string;
   unblockedDependents: UnblockedDependentResult[];
   waveCompleted?: WaveCompleteNotification | null;
-  wake?: { sent: boolean; status?: number; reason?: string };
+  wake?: WakePingResult;
 }
 
 export async function reviewAgentTask(
@@ -889,7 +987,8 @@ export async function maybeSendBusWakePing(
   env: Env,
   posted: PostMessageResult,
   fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
-): Promise<{ sent: boolean; status?: number; reason?: string }> {
+  options?: { db?: D1Database; force?: boolean; nowMs?: number },
+): Promise<WakePingResult> {
   if (!posted.shouldWake) {
     const reason = posted.hopLimitReached
       ? "hop_limit_reached"
@@ -897,6 +996,23 @@ export async function maybeSendBusWakePing(
         ? "blocked"
         : "wake_disabled";
     return { sent: false, reason };
+  }
+  const db = options?.db ?? env.COCKPIT_DB;
+  if (db && !options?.force) {
+    try {
+      const cooldown = await getAgentWakeCooldown(db, posted.toAddress, options?.nowMs);
+      if (cooldown.inCooldown) {
+        return {
+          sent: false,
+          reason: "wake_cooldown_deferred",
+          wakeDeferred: true,
+          nextEligibleWakeAt: cooldown.nextEligibleWakeAt,
+          cooldownRemainingSec: cooldown.cooldownRemainingSec,
+        };
+      }
+    } catch {
+      // Fall through if an older schema lacks cooldown columns before migration 0006.
+    }
   }
   const webhookUrl = env.BUS_WAKE_WEBHOOK_URL?.trim();
   if (!webhookUrl) {
@@ -944,6 +1060,13 @@ export async function maybeSendBusWakePing(
               : "webhook_returned_not_ok",
         };
       }
+      if (db) {
+        try {
+          await recordAgentWokenAt(db, posted.toAddress);
+        } catch {
+          // Ignore if cooldown columns are not migrated yet.
+        }
+      }
       return { sent: true, status: res.status };
     } catch {
       return { sent: false, status: res.status, reason: "invalid_webhook_json" };
@@ -958,6 +1081,13 @@ export async function maybeSendBusWakePing(
     };
   }
 
+  if (db) {
+    try {
+      await recordAgentWokenAt(db, posted.toAddress);
+    } catch {
+      // Ignore if cooldown columns are not migrated yet.
+    }
+  }
   return { sent: true, status: res.status };
 }
 
@@ -1426,7 +1556,7 @@ export async function updateAgentGroup(
 export interface GroupBroadcastDelivery {
   toAddress: string;
   posted: PostMessageResult;
-  wake: { sent: boolean; status?: number; reason?: string };
+  wake: WakePingResult;
 }
 
 export async function broadcastToAgentGroup(
@@ -1600,7 +1730,26 @@ export interface WaveStatusReport {
   pendingReviewRoles: string[];
   doneRoles: string[];
   needsHumanRoles: string[];
+  cooldownRoles: Array<{
+    address: string;
+    nextEligibleWakeAt: string | null;
+    cooldownRemainingSec: number;
+  }>;
   summaries: WaveTaskSummary[];
+}
+
+export interface RepingWaveResult {
+  waveId: string;
+  onlyPending: boolean;
+  attempted: number;
+  sentCount: number;
+  deferredCount: number;
+  results: Array<{
+    taskId: string;
+    toAddress: string;
+    status: AgentTaskStatus;
+    wake: WakePingResult;
+  }>;
 }
 
 export async function getWaveStatus(
@@ -1627,8 +1776,29 @@ export async function getWaveStatus(
   const byStatus = (status: AgentTaskStatus) =>
     tasks.filter((t) => t.status === status).map((t) => t.to_address);
 
+  const pendingRoles = byStatus("pending");
   const doneRoles = byStatus("done");
   const isComplete = tasks.length > 0 && doneRoles.length === tasks.length;
+
+  const cooldownRoles: Array<{
+    address: string;
+    nextEligibleWakeAt: string | null;
+    cooldownRemainingSec: number;
+  }> = [];
+  for (const role of new Set(pendingRoles)) {
+    try {
+      const cd = await getAgentWakeCooldown(db, role);
+      if (cd.inCooldown) {
+        cooldownRoles.push({
+          address: role,
+          nextEligibleWakeAt: cd.nextEligibleWakeAt,
+          cooldownRemainingSec: cd.cooldownRemainingSec,
+        });
+      }
+    } catch {
+      // Ignore if cooldown columns are not migrated yet.
+    }
+  }
 
   return {
     waveId: cleanWave,
@@ -1640,12 +1810,13 @@ export async function getWaveStatus(
     coordinatorNotifiedAt: wave?.coordinator_notified_at ?? null,
     isComplete,
     totalTasks: tasks.length,
-    pendingRoles: byStatus("pending"),
+    pendingRoles,
     inProgressRoles: byStatus("in_progress"),
     blockedRoles: byStatus("blocked"),
     pendingReviewRoles: byStatus("pending_review"),
     doneRoles,
     needsHumanRoles: byStatus("needs_human"),
+    cooldownRoles,
     summaries: tasks.map((t) => ({
       taskId: t.id,
       toAddress: t.to_address,
@@ -1653,5 +1824,75 @@ export async function getWaveStatus(
       title: t.title,
       resultSummary: t.result_summary,
     })),
+  };
+}
+
+export async function repingAgentWave(
+  db: D1Database,
+  env: Env,
+  input: {
+    waveId: string;
+    onlyPending?: boolean;
+    force?: boolean;
+  },
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+): Promise<RepingWaveResult> {
+  const cleanWave = input.waveId.trim();
+  if (!cleanWave) {
+    throw new AgentBusError("waveId is required.", 400);
+  }
+  const onlyPending = input.onlyPending ?? true;
+  const tasksRes = await db
+    .prepare(
+      onlyPending
+        ? "SELECT * FROM agent_tasks WHERE wave_id = ? AND status = 'pending' ORDER BY created_at ASC"
+        : "SELECT * FROM agent_tasks WHERE wave_id = ? AND status IN ('pending', 'in_progress') ORDER BY created_at ASC",
+    )
+    .bind(cleanWave)
+    .all<AgentTaskRow>();
+
+  const results: RepingWaveResult["results"] = [];
+  let sentCount = 0;
+  let deferredCount = 0;
+
+  for (const task of tasksRes.results) {
+    const hopLimitReached = task.hop_count > task.max_hops;
+    const wake = await maybeSendBusWakePing(
+      env,
+      {
+        threadId: task.thread_id,
+        taskId: task.id,
+        fromAddress: task.from_address,
+        toAddress: task.to_address,
+        hopCount: task.hop_count,
+        maxHops: task.max_hops,
+        hopLimitReached,
+        hopWarning: computeHopWarning(task.hop_count, task.max_hops),
+        isWake: true,
+        waveId: task.wave_id ?? cleanWave,
+        shouldWake: !hopLimitReached,
+        triggerTag: buildTriggerTag(task.to_address),
+        taskStatus: task.status,
+      },
+      fetchImpl,
+      { db, force: input.force },
+    );
+    if (wake.sent) sentCount += 1;
+    if (wake.wakeDeferred) deferredCount += 1;
+    results.push({
+      taskId: task.id,
+      toAddress: task.to_address,
+      status: task.status,
+      wake,
+    });
+  }
+
+  return {
+    waveId: cleanWave,
+    onlyPending,
+    attempted: results.length,
+    sentCount,
+    deferredCount,
+    results,
   };
 }

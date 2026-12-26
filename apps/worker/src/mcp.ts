@@ -8,6 +8,7 @@ import {
   createAgentGroup,
   getAgentGroup,
   getWaveStatus,
+  repingAgentWave,
   listAgentDirectory,
   listAgentGroups,
   maybeSendBusWakePing,
@@ -569,6 +570,21 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       const db = requireBusDb(env);
       const status = await getWaveStatus(db, waveId);
       return toPlainTextResult(JSON.stringify(status, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_reping_wave",
+    "Re-send wake pings for stale pending tasks in a broadcast wave without creating duplicate tasks. Respects per-role wake cooldown unless force=true.",
+    {
+      waveId: z.string().min(1),
+      onlyPending: z.boolean().optional(),
+      force: z.boolean().optional(),
+    },
+    async (args) => {
+      const db = requireBusDb(env);
+      const result = await repingAgentWave(db, env, args);
+      return toPlainTextResult(JSON.stringify(result, null, 2));
     },
   );
 
