@@ -2023,4 +2023,69 @@ describe("hybrid doorbell dynamic conversation_id", () => {
       }),
     ).rejects.toMatchObject({ status: 400 });
   });
+
+  it("returns targetConversationId and directWakeHint from post, complete, and review", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder",
+      wakeMode: "email",
+      conversationId: "c_builder123",
+    });
+    await registerAgent(db, {
+      address: "inkdrop-qa-ops",
+      description: "QA",
+      wakeMode: "email",
+      conversationId: "c_qaops456",
+    });
+    await registerAgent(db, {
+      address: "no-conv-role",
+      description: "Email only",
+      wakeMode: "email",
+    });
+
+    // Unbound target omits direct wake hint
+    const noHint = await postAgentMessage(db, {
+      fromAddress: "inkdrop-builder",
+      toAddress: "no-conv-role",
+      body: "Ping",
+      wake: false,
+    });
+    expect(noHint.targetConversationId).toBeUndefined();
+    expect(noHint.directWakeHint).toBeUndefined();
+
+    // Bound target returns exact conversationId + minimal directWakeHint
+    const posted = await postAgentMessage(db, {
+      fromAddress: "inkdrop-builder",
+      toAddress: "inkdrop-qa-ops",
+      body: "Review PR",
+      wake: false,
+      requiresReview: true,
+    });
+    expect(posted.targetConversationId).toBe("c_qaops456");
+    expect(posted.directWakeHint).toContain("c_qaops456");
+    expect(posted.directWakeHint).toContain(posted.threadId);
+    expect(posted.directWakeHint).toContain(posted.taskId!);
+
+    // Complete returns hint targeting the task sender (inkdrop-builder)
+    await claimAgentTask(db, { claimedBy: "inkdrop-qa-ops", taskId: posted.taskId! });
+    const completed = await completeAgentTask(db, {
+      taskId: posted.taskId!,
+      resultSummary: "Needs one tweak",
+      wake: false,
+    });
+    expect(completed.targetConversationId).toBe("c_builder123");
+    expect(completed.directWakeHint).toContain("c_builder123");
+
+    // Review request_changes returns hint targeting assignee (inkdrop-qa-ops)
+    const reviewed = await reviewAgentTask(db, {
+      taskId: posted.taskId!,
+      reviewerAddress: "inkdrop-builder",
+      decision: "request_changes",
+      notes: "Re-check edge case",
+      wake: false,
+    });
+    expect(reviewed.targetConversationId).toBe("c_qaops456");
+    expect(reviewed.directWakeHint).toContain("c_qaops456");
+  });
 });
