@@ -361,6 +361,11 @@ export async function listAgentDirectory(db: D1Database): Promise<AgentDirectory
   return res.results;
 }
 
+export interface DirectWakeHintResult {
+  targetConversationId: string | null;
+  directWakeHint: string | null;
+}
+
 export interface PostMessageResult {
   threadId: string;
   taskId: string | null;
@@ -377,6 +382,38 @@ export interface PostMessageResult {
   taskStatus: AgentTaskStatus | null;
   dependsOnIds?: string[];
   contract?: TaskContract | null;
+  targetConversationId?: string | null;
+  directWakeHint?: string | null;
+}
+
+export async function buildDirectWakeHint(
+  db: D1Database,
+  toAddress: string,
+  threadId: string,
+  taskId: string | null,
+): Promise<DirectWakeHintResult> {
+  if (!toAddress || toAddress === "human") {
+    return { targetConversationId: null, directWakeHint: null };
+  }
+  try {
+    const row = await db
+      .prepare(
+        "SELECT address, description, wake_mode, trigger_tag, conversation_id, last_woken_at, wake_cooldown_sec, updated_at FROM agent_directory WHERE address = ?",
+      )
+      .bind(toAddress)
+      .first<AgentDirectoryEntry>();
+    const convId = row?.conversation_id?.trim() || null;
+    if (!convId) {
+      return { targetConversationId: null, directWakeHint: null };
+    }
+    const taskPart = taskId ? ` taskId:${taskId}` : "";
+    return {
+      targetConversationId: convId,
+      directWakeHint: `Use direct cross-conversation messaging (send_message) with conversation_id "${convId}" and minimal payload: [PC-BUS DIRECT] to:${toAddress} threadId:${threadId}${taskPart} — fall back to Gmail PC-BUS ${toAddress} only if busy/unreachable.`,
+    };
+  } catch {
+    return { targetConversationId: null, directWakeHint: null };
+  }
 }
 
 export interface AgentMessageContext {
@@ -582,6 +619,10 @@ export async function postAgentMessage(
 
   const triggerTag = buildTriggerTag(toAddress);
   const shouldWake = requestedWake && !hopLimitReached && taskStatus !== "blocked";
+  const directHint =
+    !hopLimitReached && taskStatus !== "blocked"
+      ? await buildDirectWakeHint(db, toAddress, threadId, taskId)
+      : { targetConversationId: null, directWakeHint: null };
 
   return {
     threadId,
@@ -599,6 +640,7 @@ export async function postAgentMessage(
     taskStatus,
     ...(dependsOnIds.length > 0 ? { dependsOnIds } : {}),
     ...(resolvedContract ? { contract: resolvedContract } : {}),
+    ...(directHint.targetConversationId ? directHint : {}),
   };
 }
 
@@ -1072,6 +1114,8 @@ export async function completeAgentTask(
     unblockedDependents: UnblockedDependentResult[];
     waveCompleted: WaveCompleteNotification | null;
     notified: NotificationWakeResult[];
+    targetConversationId?: string | null;
+    directWakeHint?: string | null;
   }
 > {
   const requestedStatus = input.status ?? "done";
@@ -1191,12 +1235,22 @@ export async function completeAgentTask(
     }
   }
 
+  const directTarget =
+    notified[0]?.toAddress ??
+    (row.from_address !== row.to_address && row.from_address !== "human"
+      ? row.from_address
+      : null);
+  const directHint = directTarget
+    ? await buildDirectWakeHint(db, directTarget, row.thread_id, row.id)
+    : { targetConversationId: null, directWakeHint: null };
+
   return {
     ...row,
     awaitingReview,
     unblockedDependents,
     waveCompleted,
     notified,
+    ...(directHint.targetConversationId ? directHint : {}),
   };
 }
 
@@ -1209,6 +1263,8 @@ export interface ReviewTaskResult {
   waveCompleted?: WaveCompleteNotification | null;
   wake?: WakePingResult;
   notified?: NotificationWakeResult[];
+  targetConversationId?: string | null;
+  directWakeHint?: string | null;
 }
 
 export async function reviewAgentTask(
@@ -1408,6 +1464,15 @@ export async function reviewAgentTask(
       }
     }
 
+    const approveTarget =
+      notified[0]?.toAddress ??
+      (updated.from_address !== reviewerAddress && updated.from_address !== "human"
+        ? updated.from_address
+        : null);
+    const approveHint = approveTarget
+      ? await buildDirectWakeHint(db, approveTarget, updated.thread_id, updated.id)
+      : { targetConversationId: null, directWakeHint: null };
+
     return {
       task: updated,
       decision,
@@ -1415,6 +1480,7 @@ export async function reviewAgentTask(
       reviewedBy: reviewerAddress,
       unblockedDependents: [],
       ...(notified.length > 0 ? { notified } : {}),
+      ...(approveHint.targetConversationId ? approveHint : {}),
     };
   }
 
@@ -1493,6 +1559,8 @@ export async function reviewAgentTask(
     }
   }
 
+  const rcHint = await buildDirectWakeHint(db, updated.to_address, updated.thread_id, updated.id);
+
   return {
     task: updated,
     decision,
@@ -1501,6 +1569,7 @@ export async function reviewAgentTask(
     unblockedDependents: [],
     wake,
     ...(notified.length > 0 ? { notified } : {}),
+    ...(rcHint.targetConversationId ? rcHint : {}),
   };
 }
 
