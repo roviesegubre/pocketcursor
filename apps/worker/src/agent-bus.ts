@@ -13,6 +13,89 @@ export const DEFAULT_MAX_HOPS = 3;
 export const HARD_MAX_HOPS = 5;
 export const HOP_WARNING_RATIO = 0.8;
 export const DEFAULT_WAKE_COOLDOWN_SEC = 900;
+export const DEFAULT_LEASE_TTL_SEC = 1800;
+
+export type ReviewVerdict = "approve" | "request_changes" | "block" | "abstain";
+export type SopTemplateName = "pr-audit" | "executive-vote" | "research-synthesis";
+
+export interface TaskContract {
+  objective?: string;
+  outputSchema?: Record<string, unknown>;
+  boundaries?: string[];
+  definitionOfDone?: string[];
+  sopTemplate?: SopTemplateName;
+}
+
+export const SOP_TEMPLATES: Record<SopTemplateName, TaskContract> = {
+  "pr-audit": {
+    sopTemplate: "pr-audit",
+    objective: "Perform a read-only architecture, security, and correctness audit of the target PR/branch.",
+    outputSchema: {
+      verdict: "approve | request_changes | block",
+      findings: "Array<{ severity: 'P0'|'P1'|'P2', location: string, issue: string, fix: string }>",
+      summary: "string",
+    },
+    boundaries: ["Read-only inspection; do not edit repository files directly."],
+    definitionOfDone: [
+      "All P0/P1 findings cite exact file/symbol locations.",
+      "Explicit verdict recorded in resultJson.",
+    ],
+  },
+  "executive-vote": {
+    sopTemplate: "executive-vote",
+    objective: "Cast a role-scoped, evidence-backed executive vote on the proposed options.",
+    outputSchema: {
+      vote: "string",
+      confidence: "high | medium | low",
+      topReasons: "string[]",
+      biggestRisk: "string",
+      mitigation: "string",
+      flipCondition: "string",
+    },
+    boundaries: ["Evaluate strictly from your registered domain lens; do not mutate repo state."],
+    definitionOfDone: [
+      "Vote, confidence, risk/mitigation, and flip condition provided.",
+      "Submitted via agent_complete_task with silent wake=false if commenting.",
+    ],
+  },
+  "research-synthesis": {
+    sopTemplate: "research-synthesis",
+    objective: "Deliver concise, source-cited findings strictly for your assigned slice.",
+    outputSchema: {
+      keyFindings: "string[]",
+      recommendations: "Array<{ item: string, priority: string, effort: 'S'|'M'|'L', risk: string }>",
+      doNotBuildYet: "string",
+      sources: "string[]",
+    },
+    boundaries: ["Stay strictly within assigned domain slice; cite every external claim."],
+    definitionOfDone: [
+      "All recommendations include priority, effort, and top risk.",
+      "Sources verified and included.",
+    ],
+  },
+};
+
+export function resolveTaskContract(
+  contract?: TaskContract | null,
+  sopTemplate?: SopTemplateName,
+): TaskContract | null {
+  const base = sopTemplate ? SOP_TEMPLATES[sopTemplate] : null;
+  if (!base && !contract) return null;
+  return {
+    ...base,
+    ...contract,
+    ...(sopTemplate ? { sopTemplate } : {}),
+  };
+}
+
+export function parseJsonSafe<T>(raw: string | null | undefined): T | null {
+  if (!raw || !raw.trim()) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
 
 const ADDRESS_RE = /^[a-z0-9][a-z0-9_-]{1,39}$/;
 
@@ -131,6 +214,11 @@ export interface AgentTaskRow {
   reviewed_by?: string | null;
   review_notes?: string | null;
   wave_id?: string | null;
+  lease_expires_at?: string | null;
+  wake_deferred?: number;
+  contract_json?: string | null;
+  result_json?: string | null;
+  review_verdict?: ReviewVerdict | null;
   created_at: string;
   updated_at: string;
 }
@@ -266,6 +354,8 @@ export interface PostMessageResult {
   shouldWake: boolean;
   triggerTag: string;
   taskStatus: AgentTaskStatus | null;
+  dependsOnIds?: string[];
+  contract?: TaskContract | null;
 }
 
 export interface AgentMessageContext {
@@ -301,6 +391,9 @@ export async function postAgentMessage(
     hopCountOverride?: number;
     waveId?: string;
     dependsOn?: string;
+    dependsOnIds?: string[];
+    contract?: TaskContract;
+    sopTemplate?: SopTemplateName;
     createTask?: boolean;
     requiresReview?: boolean;
     wake?: boolean;
@@ -365,43 +458,97 @@ export async function postAgentMessage(
   const requiresReview = input.requiresReview ? 1 : 0;
   const taskId = createTask ? `task-${crypto.randomUUID().slice(0, 8)}` : null;
 
+  const resolvedContract = resolveTaskContract(input.contract, input.sopTemplate);
+  const contractJson = resolvedContract ? JSON.stringify(resolvedContract) : null;
+  const depIdSet = new Set<string>();
+  if (input.dependsOn?.trim()) depIdSet.add(input.dependsOn.trim());
+  for (const d of input.dependsOnIds ?? []) {
+    if (d?.trim()) depIdSet.add(d.trim());
+  }
+  const dependsOnIds = [...depIdSet];
+  const primaryDependsOn = dependsOnIds[0] ?? null;
+
   let taskStatus: AgentTaskStatus | null = null;
   if (createTask && taskId) {
-    const dependsOn = input.dependsOn?.trim() || null;
     if (hopLimitReached) {
       taskStatus = "needs_human";
-    } else if (dependsOn) {
-      const parent = await db
-        .prepare("SELECT status FROM agent_tasks WHERE id = ?")
-        .bind(dependsOn)
-        .first<{ status: AgentTaskStatus }>();
-      taskStatus = parent?.status === "done" ? "pending" : "blocked";
+    } else if (dependsOnIds.length > 0) {
+      let allParentsDone = true;
+      for (const depId of dependsOnIds) {
+        const parent = await db
+          .prepare("SELECT status FROM agent_tasks WHERE id = ?")
+          .bind(depId)
+          .first<{ status: AgentTaskStatus }>();
+        if (parent?.status !== "done") {
+          allParentsDone = false;
+          break;
+        }
+      }
+      taskStatus = allParentsDone ? "pending" : "blocked";
     } else {
       taskStatus = "pending";
     }
 
     const title = (input.title?.trim() || rawBody.slice(0, 80)).trim();
-    await db
-      .prepare(
-        `INSERT INTO agent_tasks (
-           id, thread_id, from_address, to_address, title, payload, status, depends_on, hop_count, max_hops, requires_review, wave_id
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .bind(
-        taskId,
-        threadId,
-        fromAddress,
-        toAddress,
-        title,
-        body,
-        taskStatus,
-        dependsOn,
-        hopCount,
-        maxHops,
-        requiresReview,
-        waveId,
-      )
-      .run();
+    try {
+      await db
+        .prepare(
+          `INSERT INTO agent_tasks (
+             id, thread_id, from_address, to_address, title, payload, status, depends_on, hop_count, max_hops, requires_review, wave_id, contract_json
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          taskId,
+          threadId,
+          fromAddress,
+          toAddress,
+          title,
+          body,
+          taskStatus,
+          primaryDependsOn,
+          hopCount,
+          maxHops,
+          requiresReview,
+          waveId,
+          contractJson,
+        )
+        .run();
+    } catch {
+      await db
+        .prepare(
+          `INSERT INTO agent_tasks (
+             id, thread_id, from_address, to_address, title, payload, status, depends_on, hop_count, max_hops, requires_review, wave_id
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .bind(
+          taskId,
+          threadId,
+          fromAddress,
+          toAddress,
+          title,
+          body,
+          taskStatus,
+          primaryDependsOn,
+          hopCount,
+          maxHops,
+          requiresReview,
+          waveId,
+        )
+        .run();
+    }
+
+    for (const depId of dependsOnIds) {
+      try {
+        await db
+          .prepare(
+            "INSERT OR IGNORE INTO agent_task_dependencies (task_id, depends_on_task_id) VALUES (?, ?)",
+          )
+          .bind(taskId, depId)
+          .run();
+      } catch {
+        // Ignore if agent_task_dependencies is not migrated yet.
+      }
+    }
   }
 
   await db
@@ -429,7 +576,43 @@ export async function postAgentMessage(
     shouldWake,
     triggerTag,
     taskStatus,
+    ...(dependsOnIds.length > 0 ? { dependsOnIds } : {}),
+    ...(resolvedContract ? { contract: resolvedContract } : {}),
   };
+}
+
+async function getAllDependencyIds(db: D1Database, task: AgentTaskRow): Promise<string[]> {
+  const ids = new Set<string>();
+  if (task.depends_on) ids.add(task.depends_on);
+  try {
+    const res = await db
+      .prepare("SELECT depends_on_task_id FROM agent_task_dependencies WHERE task_id = ?")
+      .bind(task.id)
+      .all<{ depends_on_task_id: string }>();
+    for (const row of res.results) {
+      if (row.depends_on_task_id) ids.add(row.depends_on_task_id);
+    }
+  } catch {
+    // Fallback to legacy single depends_on column before migration 0007.
+  }
+  return [...ids];
+}
+
+async function findUnmetDependency(
+  db: D1Database,
+  task: AgentTaskRow,
+): Promise<{ depId: string; status: string } | null> {
+  const depIds = await getAllDependencyIds(db, task);
+  for (const depId of depIds) {
+    const dep = await db
+      .prepare("SELECT status FROM agent_tasks WHERE id = ?")
+      .bind(depId)
+      .first<{ status: AgentTaskStatus }>();
+    if (dep?.status !== "done") {
+      return { depId, status: dep?.status ?? "missing" };
+    }
+  }
+  return null;
 }
 
 export async function claimAgentTask(
@@ -438,6 +621,7 @@ export async function claimAgentTask(
     claimedBy: string;
     taskId?: string;
     toAddress?: string;
+    leaseTtlSec?: number;
   },
 ): Promise<{ claimed: boolean; idempotent?: boolean; task: AgentTaskRow | null; reason?: string }> {
   const claimedBy = normalizeAddress(input.claimedBy);
@@ -496,15 +680,8 @@ export async function claimAgentTask(
       .all<AgentTaskRow>();
 
     for (const row of rows.results) {
-      if (!row.depends_on) {
-        candidate = row;
-        break;
-      }
-      const dep = await db
-        .prepare("SELECT status FROM agent_tasks WHERE id = ?")
-        .bind(row.depends_on)
-        .first<{ status: AgentTaskStatus }>();
-      if (dep?.status === "done") {
+      const unmet = await findUnmetDependency(db, row);
+      if (!unmet) {
         candidate = row;
         break;
       }
@@ -519,28 +696,41 @@ export async function claimAgentTask(
     }
   }
 
-  if (candidate.depends_on) {
-    const dep = await db
-      .prepare("SELECT status FROM agent_tasks WHERE id = ?")
-      .bind(candidate.depends_on)
-      .first<{ status: AgentTaskStatus }>();
-    if (dep?.status !== "done") {
-      return {
-        claimed: false,
-        task: candidate,
-        reason: `Task '${candidate.id}' is blocked on '${candidate.depends_on}' (status: ${dep?.status ?? "missing"}).`,
-      };
-    }
+  const unmetDep = await findUnmetDependency(db, candidate);
+  if (unmetDep) {
+    return {
+      claimed: false,
+      task: candidate,
+      reason: `Task '${candidate.id}' is blocked on '${unmetDep.depId}' (status: ${unmetDep.status}).`,
+    };
   }
 
-  const update = await db
-    .prepare(
-      `UPDATE agent_tasks
-       SET status = 'in_progress', claimed_by = ?, updated_at = datetime('now')
-       WHERE id = ? AND to_address = ? AND status IN ('pending', 'blocked')`,
-    )
-    .bind(claimedBy, candidate.id, claimedBy)
-    .run();
+  const leaseTtlSec =
+    typeof input.leaseTtlSec === "number" && input.leaseTtlSec > 0
+      ? Math.floor(input.leaseTtlSec)
+      : DEFAULT_LEASE_TTL_SEC;
+  const leaseExpiresAt = new Date(Date.now() + leaseTtlSec * 1000).toISOString();
+
+  let update: D1Result<unknown>;
+  try {
+    update = await db
+      .prepare(
+        `UPDATE agent_tasks
+         SET status = 'in_progress', claimed_by = ?, lease_expires_at = ?, wake_deferred = 0, updated_at = datetime('now')
+         WHERE id = ? AND to_address = ? AND status IN ('pending', 'blocked')`,
+      )
+      .bind(claimedBy, leaseExpiresAt, candidate.id, claimedBy)
+      .run();
+  } catch {
+    update = await db
+      .prepare(
+        `UPDATE agent_tasks
+         SET status = 'in_progress', claimed_by = ?, updated_at = datetime('now')
+         WHERE id = ? AND to_address = ? AND status IN ('pending', 'blocked')`,
+      )
+      .bind(claimedBy, candidate.id, claimedBy)
+      .run();
+  }
 
   if ((update.meta?.changes ?? 0) === 0) {
     return {
@@ -573,7 +763,8 @@ export async function unblockAndWakeDependents(
   env?: Env,
   fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
 ): Promise<UnblockedDependentResult[]> {
-  const childrenRes = await db
+  const childMap = new Map<string, AgentTaskRow>();
+  const legacyRes = await db
     .prepare(
       `SELECT * FROM agent_tasks
        WHERE depends_on = ? AND status = 'blocked'
@@ -581,9 +772,32 @@ export async function unblockAndWakeDependents(
     )
     .bind(parentTaskId)
     .all<AgentTaskRow>();
+  for (const row of legacyRes.results) {
+    childMap.set(row.id, row);
+  }
+  try {
+    const dagRes = await db
+      .prepare(
+        `SELECT t.* FROM agent_tasks t
+         INNER JOIN agent_task_dependencies d ON d.task_id = t.id
+         WHERE d.depends_on_task_id = ? AND t.status = 'blocked'
+         ORDER BY t.created_at ASC`,
+      )
+      .bind(parentTaskId)
+      .all<AgentTaskRow>();
+    for (const row of dagRes.results) {
+      childMap.set(row.id, row);
+    }
+  } catch {
+    // Ignore before migration 0007.
+  }
 
   const unblocked: UnblockedDependentResult[] = [];
-  for (const child of childrenRes.results) {
+  for (const child of childMap.values()) {
+    // Multi-parent DAG gate: only unblock once ALL parent dependencies are 'done'.
+    const unmet = await findUnmetDependency(db, child);
+    if (unmet) continue;
+
     const upd = await db
       .prepare(
         `UPDATE agent_tasks
@@ -639,6 +853,7 @@ export interface AgentGroupWaveRow {
   title: string | null;
   on_wave_complete_wake: number;
   coordinator_notified_at: string | null;
+  prompt_body?: string | null;
   created_at: string;
 }
 
@@ -716,6 +931,7 @@ export async function completeAgentTask(
   input: {
     taskId: string;
     resultSummary: string;
+    resultJson?: Record<string, unknown>;
     status?: "done" | "needs_human";
   },
   env?: Env,
@@ -746,14 +962,27 @@ export async function completeAgentTask(
   const awaitingReview = requestedStatus === "done" && existing.requires_review === 1;
   const effectiveStatus: AgentTaskStatus = awaitingReview ? "pending_review" : requestedStatus;
 
-  const res = await db
-    .prepare(
-      `UPDATE agent_tasks
-       SET status = ?, result_summary = ?, updated_at = datetime('now')
-       WHERE id = ?`,
-    )
-    .bind(effectiveStatus, summary, taskId)
-    .run();
+  const resultJsonStr = input.resultJson ? JSON.stringify(input.resultJson) : null;
+  let res: D1Result<unknown>;
+  try {
+    res = await db
+      .prepare(
+        `UPDATE agent_tasks
+         SET status = ?, result_summary = ?, result_json = COALESCE(?, result_json), lease_expires_at = NULL, wake_deferred = 0, updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .bind(effectiveStatus, summary, resultJsonStr, taskId)
+      .run();
+  } catch {
+    res = await db
+      .prepare(
+        `UPDATE agent_tasks
+         SET status = ?, result_summary = ?, updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .bind(effectiveStatus, summary, taskId)
+      .run();
+  }
 
   if ((res.meta?.changes ?? 0) === 0) {
     throw new AgentBusError(`Task '${input.taskId}' not found.`, 404);
@@ -789,6 +1018,7 @@ export async function completeAgentTask(
 export interface ReviewTaskResult {
   task: AgentTaskRow;
   decision: "approve" | "request_changes";
+  verdict: ReviewVerdict;
   reviewedBy: string;
   unblockedDependents: UnblockedDependentResult[];
   waveCompleted?: WaveCompleteNotification | null;
@@ -800,7 +1030,8 @@ export async function reviewAgentTask(
   input: {
     taskId: string;
     reviewerAddress: string;
-    decision: "approve" | "request_changes";
+    decision?: "approve" | "request_changes";
+    verdict?: ReviewVerdict;
     notes: string;
     wake?: boolean;
   },
@@ -862,15 +1093,30 @@ export async function reviewAgentTask(
     );
   }
 
-  if (input.decision === "approve") {
-    await db
-      .prepare(
-        `UPDATE agent_tasks
-         SET status = 'done', reviewed_by = ?, review_notes = ?, updated_at = datetime('now')
-         WHERE id = ?`,
-      )
-      .bind(reviewerAddress, notes, task.id)
-      .run();
+  const verdict: ReviewVerdict = input.verdict ?? input.decision ?? "request_changes";
+  const decision: "approve" | "request_changes" =
+    verdict === "approve" ? "approve" : "request_changes";
+
+  if (verdict === "approve") {
+    try {
+      await db
+        .prepare(
+          `UPDATE agent_tasks
+           SET status = 'done', reviewed_by = ?, review_notes = ?, review_verdict = 'approve', lease_expires_at = NULL, wake_deferred = 0, updated_at = datetime('now')
+           WHERE id = ?`,
+        )
+        .bind(reviewerAddress, notes, task.id)
+        .run();
+    } catch {
+      await db
+        .prepare(
+          `UPDATE agent_tasks
+           SET status = 'done', reviewed_by = ?, review_notes = ?, updated_at = datetime('now')
+           WHERE id = ?`,
+        )
+        .bind(reviewerAddress, notes, task.id)
+        .run();
+    }
 
     const updated = await db
       .prepare("SELECT * FROM agent_tasks WHERE id = ?")
@@ -884,22 +1130,72 @@ export async function reviewAgentTask(
     const waveCompleted = await maybeNotifyCoordinatorOnWaveComplete(db, updated, env, fetchImpl);
     return {
       task: updated,
-      decision: "approve",
+      decision,
+      verdict,
       reviewedBy: reviewerAddress,
       unblockedDependents,
       waveCompleted,
     };
   }
 
-  // request_changes: reopen task as pending, clear claimed_by, record review notes, and optionally wake assignee
-  await db
-    .prepare(
-      `UPDATE agent_tasks
-       SET status = 'pending', claimed_by = NULL, reviewed_by = ?, review_notes = ?, updated_at = datetime('now')
-       WHERE id = ?`,
-    )
-    .bind(reviewerAddress, notes, task.id)
-    .run();
+  if (verdict === "block" || verdict === "abstain") {
+    const nextStatus: AgentTaskStatus = verdict === "block" ? "needs_human" : "pending_review";
+    try {
+      await db
+        .prepare(
+          `UPDATE agent_tasks
+           SET status = ?, reviewed_by = ?, review_notes = ?, review_verdict = ?, updated_at = datetime('now')
+           WHERE id = ?`,
+        )
+        .bind(nextStatus, reviewerAddress, notes, verdict, task.id)
+        .run();
+    } catch {
+      await db
+        .prepare(
+          `UPDATE agent_tasks
+           SET status = ?, reviewed_by = ?, review_notes = ?, updated_at = datetime('now')
+           WHERE id = ?`,
+        )
+        .bind(nextStatus, reviewerAddress, notes, task.id)
+        .run();
+    }
+
+    const updated = await db
+      .prepare("SELECT * FROM agent_tasks WHERE id = ?")
+      .bind(task.id)
+      .first<AgentTaskRow>();
+    if (!updated) {
+      throw new AgentBusError(`Task '${task.id}' not found after review update.`, 404);
+    }
+    return {
+      task: updated,
+      decision,
+      verdict,
+      reviewedBy: reviewerAddress,
+      unblockedDependents: [],
+    };
+  }
+
+  // request_changes: reopen task as pending, clear claimed_by/lease, record review notes, and optionally wake assignee
+  try {
+    await db
+      .prepare(
+        `UPDATE agent_tasks
+         SET status = 'pending', claimed_by = NULL, lease_expires_at = NULL, reviewed_by = ?, review_notes = ?, review_verdict = 'request_changes', updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .bind(reviewerAddress, notes, task.id)
+      .run();
+  } catch {
+    await db
+      .prepare(
+        `UPDATE agent_tasks
+         SET status = 'pending', claimed_by = NULL, reviewed_by = ?, review_notes = ?, updated_at = datetime('now')
+         WHERE id = ?`,
+      )
+      .bind(reviewerAddress, notes, task.id)
+      .run();
+  }
 
   const updated = await db
     .prepare("SELECT * FROM agent_tasks WHERE id = ?")
@@ -935,18 +1231,38 @@ export async function reviewAgentTask(
 
   return {
     task: updated,
-    decision: "request_changes",
+    decision,
+    verdict,
     reviewedBy: reviewerAddress,
     unblockedDependents: [],
     wake,
   };
 }
 
+export interface ReadThreadOptions {
+  compact?: boolean;
+  limit?: number;
+  cursor?: number;
+}
+
+export interface ReadThreadResult {
+  threadId: string;
+  waveId: string | null;
+  compact?: boolean;
+  totalMessages?: number;
+  nextCursor?: number | null;
+  wavePrompts?: Record<string, string>;
+  pinnedArtifacts?: AgentGroupArtifactRow[];
+  tasks: AgentTaskRow[];
+  messages: AgentMessageRow[];
+}
+
 export async function readAgentThread(
   db: D1Database,
   threadId: string,
   waveId?: string,
-): Promise<{ threadId: string; waveId: string | null; tasks: AgentTaskRow[]; messages: AgentMessageRow[] }> {
+  options?: ReadThreadOptions,
+): Promise<ReadThreadResult> {
   const trimmed = threadId.trim();
   if (!trimmed) {
     throw new AgentBusError("threadId is required.", 400);
@@ -975,11 +1291,114 @@ export async function readAgentThread(
           .all<AgentMessageRow>(),
       ]);
 
+  const allMessages = messagesRes.results;
+  const totalMessages = allMessages.length;
+  let slicedMessages = allMessages;
+  let nextCursor: number | null = null;
+
+  if (typeof options?.cursor === "number" && Number.isFinite(options.cursor)) {
+    slicedMessages = slicedMessages.filter((m) => m.id > options.cursor!);
+  }
+  if (typeof options?.limit === "number" && Number.isFinite(options.limit) && options.limit > 0) {
+    const cap = Math.floor(options.limit);
+    if (typeof options?.cursor === "number" && Number.isFinite(options.cursor)) {
+      if (slicedMessages.length > cap) {
+        slicedMessages = slicedMessages.slice(0, cap);
+        nextCursor = slicedMessages[slicedMessages.length - 1]?.id ?? null;
+      }
+    } else if (slicedMessages.length > cap) {
+      // Without a cursor, return the latest N messages to keep context fresh.
+      slicedMessages = slicedMessages.slice(-cap);
+      nextCursor = slicedMessages[slicedMessages.length - 1]?.id ?? null;
+    }
+  }
+
+  if (!options?.compact) {
+    return {
+      threadId: trimmed,
+      waveId: cleanWave,
+      ...(options?.limit !== undefined || options?.cursor !== undefined
+        ? { totalMessages, nextCursor }
+        : {}),
+      tasks: tasksRes.results,
+      messages: slicedMessages,
+    };
+  }
+
+  // Compact mode: deduplicate repeated wave broadcast prompts & include pinned group artifacts.
+  const wavePrompts: Record<string, string> = {};
+  const waveRows = await db
+    .prepare("SELECT * FROM agent_group_waves WHERE thread_id = ?")
+    .bind(trimmed)
+    .all<AgentGroupWaveRow>();
+  for (const w of waveRows.results) {
+    if (w.prompt_body) {
+      wavePrompts[w.wave_id] = w.prompt_body;
+    }
+  }
+
+  // Also deduplicate legacy waves where identical broadcast bodies repeat across 2+ recipients.
+  const bodyCountsByWave = new Map<string, Map<string, number>>();
+  for (const m of allMessages) {
+    if (!m.wave_id || !m.task_id) continue;
+    let map = bodyCountsByWave.get(m.wave_id);
+    if (!map) {
+      map = new Map<string, number>();
+      bodyCountsByWave.set(m.wave_id, map);
+    }
+    map.set(m.body, (map.get(m.body) ?? 0) + 1);
+  }
+  for (const [wid, counts] of bodyCountsByWave.entries()) {
+    if (wavePrompts[wid]) continue;
+    for (const [bodyText, cnt] of counts.entries()) {
+      if (cnt >= 2) {
+        wavePrompts[wid] = bodyText;
+        break;
+      }
+    }
+  }
+
+  const compactTasks = tasksRes.results.map((t) => {
+    if (t.wave_id && wavePrompts[t.wave_id] && t.payload.length > 240) {
+      return {
+        ...t,
+        payload: `[See wavePrompts['${t.wave_id}']]`,
+      };
+    }
+    return t;
+  });
+
+  const compactMessages = slicedMessages.map((m) => {
+    if (m.wave_id && m.task_id && wavePrompts[m.wave_id] && m.body === wavePrompts[m.wave_id]) {
+      return {
+        ...m,
+        body: `[Wave '${m.wave_id}' broadcast — see wavePrompts['${m.wave_id}']]`,
+      };
+    }
+    return m;
+  });
+
+  let pinnedArtifacts: AgentGroupArtifactRow[] | undefined;
+  if (trimmed.startsWith("group-")) {
+    const groupRow = await db
+      .prepare("SELECT id FROM agent_groups WHERE thread_id = ?")
+      .bind(trimmed)
+      .first<{ id: string }>();
+    if (groupRow?.id) {
+      pinnedArtifacts = await listGroupArtifacts(db, groupRow.id);
+    }
+  }
+
   return {
     threadId: trimmed,
     waveId: cleanWave,
-    tasks: tasksRes.results,
-    messages: messagesRes.results,
+    compact: true,
+    totalMessages,
+    nextCursor,
+    wavePrompts,
+    ...(pinnedArtifacts ? { pinnedArtifacts } : {}),
+    tasks: compactTasks,
+    messages: compactMessages,
   };
 }
 
@@ -1002,6 +1421,16 @@ export async function maybeSendBusWakePing(
     try {
       const cooldown = await getAgentWakeCooldown(db, posted.toAddress, options?.nowMs);
       if (cooldown.inCooldown) {
+        if (posted.taskId) {
+          try {
+            await db
+              .prepare("UPDATE agent_tasks SET wake_deferred = 1, updated_at = datetime('now') WHERE id = ?")
+              .bind(posted.taskId)
+              .run();
+          } catch {
+            // Ignore before migration 0007.
+          }
+        }
         return {
           sent: false,
           reason: "wake_cooldown_deferred",
@@ -1063,8 +1492,14 @@ export async function maybeSendBusWakePing(
       if (db) {
         try {
           await recordAgentWokenAt(db, posted.toAddress);
+          if (posted.taskId) {
+            await db
+              .prepare("UPDATE agent_tasks SET wake_deferred = 0 WHERE id = ?")
+              .bind(posted.taskId)
+              .run();
+          }
         } catch {
-          // Ignore if cooldown columns are not migrated yet.
+          // Ignore if cooldown/v2 columns are not migrated yet.
         }
       }
       return { sent: true, status: res.status };
@@ -1084,8 +1519,14 @@ export async function maybeSendBusWakePing(
   if (db) {
     try {
       await recordAgentWokenAt(db, posted.toAddress);
+      if (posted.taskId) {
+        await db
+          .prepare("UPDATE agent_tasks SET wake_deferred = 0 WHERE id = ?")
+          .bind(posted.taskId)
+          .run();
+      }
     } catch {
-      // Ignore if cooldown columns are not migrated yet.
+      // Ignore if cooldown/v2 columns are not migrated yet.
     }
   }
   return { sent: true, status: res.status };
@@ -1161,6 +1602,8 @@ export interface AgentGroupArtifactRow {
   uri: string;
   summary: string | null;
   pinned_by: string;
+  version?: number;
+  owner_address?: string | null;
   updated_at: string;
 }
 
@@ -1370,6 +1813,8 @@ export async function pinGroupArtifact(
     uri: string;
     summary?: string;
     pinnedBy: string;
+    expectedVersion?: number;
+    ownerAddress?: string;
   },
 ): Promise<AgentGroupArtifactRow> {
   const groupId = normalizeGroupId(input.groupId);
@@ -1406,21 +1851,76 @@ export async function pinGroupArtifact(
     }
   }
 
+  const existingArtifact = await db
+    .prepare("SELECT * FROM agent_group_artifacts WHERE group_id = ? AND artifact_key = ?")
+    .bind(groupId, artifactKey)
+    .first<AgentGroupArtifactRow>();
+
+  if (existingArtifact) {
+    const currentVersion = existingArtifact.version ?? 1;
+    if (
+      existingArtifact.owner_address &&
+      pinnedBy !== "human" &&
+      pinnedBy !== existingArtifact.owner_address &&
+      pinnedBy !== group.coordinator_address
+    ) {
+      throw new AgentBusError(
+        `Artifact '${artifactKey}' is owned by '${existingArtifact.owner_address}'; only the owner, coordinator, or human can update it.`,
+        403,
+      );
+    }
+    if (input.expectedVersion !== undefined && input.expectedVersion !== currentVersion) {
+      throw new AgentBusError(
+        `Artifact '${artifactKey}' version conflict: expected v${input.expectedVersion}, current is v${currentVersion}.`,
+        409,
+      );
+    }
+  } else if (input.expectedVersion !== undefined && input.expectedVersion !== 0) {
+    throw new AgentBusError(
+      `Artifact '${artifactKey}' does not exist yet (expected v${input.expectedVersion}).`,
+      409,
+    );
+  }
+
+  const nextVersion = existingArtifact ? (existingArtifact.version ?? 1) + 1 : 1;
+  const ownerAddress = input.ownerAddress
+    ? normalizeAddress(input.ownerAddress)
+    : (existingArtifact?.owner_address ?? pinnedBy);
   const id = `art-${crypto.randomUUID().slice(0, 8)}`;
-  await db
-    .prepare(
-      `INSERT INTO agent_group_artifacts (id, group_id, artifact_key, kind, title, uri, summary, pinned_by, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
-       ON CONFLICT(group_id, artifact_key) DO UPDATE SET
-         kind = excluded.kind,
-         title = excluded.title,
-         uri = excluded.uri,
-         summary = excluded.summary,
-         pinned_by = excluded.pinned_by,
-         updated_at = datetime('now')`,
-    )
-    .bind(id, groupId, artifactKey, kind, title, uri, summary, pinnedBy)
-    .run();
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO agent_group_artifacts (id, group_id, artifact_key, kind, title, uri, summary, pinned_by, version, owner_address, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(group_id, artifact_key) DO UPDATE SET
+           kind = excluded.kind,
+           title = excluded.title,
+           uri = excluded.uri,
+           summary = excluded.summary,
+           pinned_by = excluded.pinned_by,
+           version = excluded.version,
+           owner_address = excluded.owner_address,
+           updated_at = datetime('now')`,
+      )
+      .bind(id, groupId, artifactKey, kind, title, uri, summary, pinnedBy, nextVersion, ownerAddress)
+      .run();
+  } catch {
+    await db
+      .prepare(
+        `INSERT INTO agent_group_artifacts (id, group_id, artifact_key, kind, title, uri, summary, pinned_by, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, datetime('now'))
+         ON CONFLICT(group_id, artifact_key) DO UPDATE SET
+           kind = excluded.kind,
+           title = excluded.title,
+           uri = excluded.uri,
+           summary = excluded.summary,
+           pinned_by = excluded.pinned_by,
+           updated_at = datetime('now')`,
+      )
+      .bind(id, groupId, artifactKey, kind, title, uri, summary, pinnedBy)
+      .run();
+  }
 
   await db
     .prepare("UPDATE agent_groups SET updated_at = datetime('now') WHERE id = ?")
@@ -1574,6 +2074,9 @@ export async function broadcastToAgentGroup(
     requiresReview?: boolean;
     wake?: boolean;
     dependsOn?: string;
+    dependsOnIds?: string[];
+    contract?: TaskContract;
+    sopTemplate?: SopTemplateName;
     repo?: string;
     branch?: string;
     prNumber?: number;
@@ -1641,27 +2144,49 @@ export async function broadcastToAgentGroup(
   const hopLimitReached = requestedWake && waveHopCount > group.max_hops;
   const hopWarning = requestedWake ? computeHopWarning(waveHopCount, group.max_hops) : null;
 
-  await db
-    .prepare(
-      `INSERT INTO agent_group_waves (wave_id, group_id, thread_id, coordinator_address, title, on_wave_complete_wake)
-       VALUES (?, ?, ?, ?, ?, ?)
-       ON CONFLICT(wave_id) DO UPDATE SET
-         on_wave_complete_wake = excluded.on_wave_complete_wake,
-         title = COALESCE(excluded.title, agent_group_waves.title)`,
-    )
-    .bind(
-      waveId,
-      group.id,
-      group.thread_id,
-      group.coordinator_address,
-      input.title?.trim() || null,
-      onWaveCompleteWake ? 1 : 0,
-    )
-    .run();
-
   const groupContextBody = `[Group: ${group.name} (${group.id}) | Wave: ${waveId} | Goal: ${group.goal}]
 
 ${input.body.trim()}`;
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO agent_group_waves (wave_id, group_id, thread_id, coordinator_address, title, on_wave_complete_wake, prompt_body)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(wave_id) DO UPDATE SET
+           on_wave_complete_wake = excluded.on_wave_complete_wake,
+           title = COALESCE(excluded.title, agent_group_waves.title),
+           prompt_body = COALESCE(excluded.prompt_body, agent_group_waves.prompt_body)`,
+      )
+      .bind(
+        waveId,
+        group.id,
+        group.thread_id,
+        group.coordinator_address,
+        input.title?.trim() || null,
+        onWaveCompleteWake ? 1 : 0,
+        groupContextBody,
+      )
+      .run();
+  } catch {
+    await db
+      .prepare(
+        `INSERT INTO agent_group_waves (wave_id, group_id, thread_id, coordinator_address, title, on_wave_complete_wake)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(wave_id) DO UPDATE SET
+           on_wave_complete_wake = excluded.on_wave_complete_wake,
+           title = COALESCE(excluded.title, agent_group_waves.title)`,
+      )
+      .bind(
+        waveId,
+        group.id,
+        group.thread_id,
+        group.coordinator_address,
+        input.title?.trim() || null,
+        onWaveCompleteWake ? 1 : 0,
+      )
+      .run();
+  }
   const deliveries: GroupBroadcastDelivery[] = [];
 
   for (const toAddress of uniqueTargets) {
@@ -1675,6 +2200,9 @@ ${input.body.trim()}`;
       hopCountOverride: waveHopCount,
       waveId,
       dependsOn: input.dependsOn,
+      dependsOnIds: input.dependsOnIds,
+      contract: input.contract,
+      sopTemplate: input.sopTemplate,
       createTask: createTasks,
       requiresReview: input.requiresReview,
       wake: input.wake,
@@ -1712,6 +2240,8 @@ export interface WaveTaskSummary {
   status: AgentTaskStatus;
   title: string;
   resultSummary: string | null;
+  reviewVerdict?: ReviewVerdict | null;
+  resultJson?: Record<string, unknown> | null;
 }
 
 export interface WaveStatusReport {
@@ -1823,6 +2353,8 @@ export async function getWaveStatus(
       status: t.status,
       title: t.title,
       resultSummary: t.result_summary,
+      ...(t.review_verdict ? { reviewVerdict: t.review_verdict } : {}),
+      ...(t.result_json ? { resultJson: parseJsonSafe<Record<string, unknown>>(t.result_json) } : {}),
     })),
   };
 }
@@ -1894,5 +2426,250 @@ export async function repingAgentWave(
     sentCount,
     deferredCount,
     results,
+  };
+}
+
+
+export interface ReviewPacket {
+  taskId: string;
+  threadId: string;
+  waveId: string | null;
+  title: string;
+  fromAddress: string;
+  toAddress: string;
+  status: AgentTaskStatus;
+  requiresReview: boolean;
+  reviewedBy: string | null;
+  reviewVerdict: ReviewVerdict | null;
+  reviewNotes: string | null;
+  contract: TaskContract | null;
+  resultSummary: string | null;
+  resultJson: Record<string, unknown> | null;
+  groupGoal: string | null;
+  pinnedArtifacts: AgentGroupArtifactRow[];
+}
+
+export async function getReviewPacket(
+  db: D1Database,
+  taskId: string,
+): Promise<ReviewPacket> {
+  const cleanId = taskId.trim();
+  if (!cleanId) {
+    throw new AgentBusError("taskId is required.", 400);
+  }
+  const task = await db
+    .prepare("SELECT * FROM agent_tasks WHERE id = ?")
+    .bind(cleanId)
+    .first<AgentTaskRow>();
+  if (!task) {
+    throw new AgentBusError(`Task '${cleanId}' not found.`, 404);
+  }
+
+  let groupGoal: string | null = null;
+  let pinnedArtifacts: AgentGroupArtifactRow[] = [];
+  if (task.thread_id.startsWith("group-")) {
+    const group = await db
+      .prepare("SELECT id, goal FROM agent_groups WHERE thread_id = ?")
+      .bind(task.thread_id)
+      .first<{ id: string; goal: string }>();
+    if (group) {
+      groupGoal = group.goal;
+      pinnedArtifacts = await listGroupArtifacts(db, group.id);
+    }
+  }
+
+  return {
+    taskId: task.id,
+    threadId: task.thread_id,
+    waveId: task.wave_id ?? null,
+    title: task.title,
+    fromAddress: task.from_address,
+    toAddress: task.to_address,
+    status: task.status,
+    requiresReview: task.requires_review === 1,
+    reviewedBy: task.reviewed_by ?? null,
+    reviewVerdict: task.review_verdict ?? null,
+    reviewNotes: task.review_notes ?? null,
+    contract: parseJsonSafe<TaskContract>(task.contract_json),
+    resultSummary: task.result_summary,
+    resultJson: parseJsonSafe<Record<string, unknown>>(task.result_json),
+    groupGoal,
+    pinnedArtifacts,
+  };
+}
+
+export interface AgentBusMaintenanceResult {
+  checkedAt: string;
+  expiredLeasesRequeued: string[];
+  deferredWakesSent: Array<{
+    taskId: string;
+    toAddress: string;
+    wake: WakePingResult;
+  }>;
+}
+
+export async function runAgentBusMaintenance(
+  db: D1Database,
+  env: Env,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+  nowMs = Date.now(),
+): Promise<AgentBusMaintenanceResult> {
+  const checkedAt = new Date(nowMs).toISOString();
+  const expiredLeasesRequeued: string[] = [];
+  const deferredWakesSent: AgentBusMaintenanceResult["deferredWakesSent"] = [];
+
+  // 1. Re-queue expired in_progress task leases.
+  try {
+    const inProgressRes = await db
+      .prepare(
+        "SELECT * FROM agent_tasks WHERE status = 'in_progress' AND lease_expires_at IS NOT NULL ORDER BY created_at ASC",
+      )
+      .all<AgentTaskRow>();
+    for (const task of inProgressRes.results) {
+      const expMs = parseSqliteTimestampMs(task.lease_expires_at);
+      if (expMs !== null && expMs <= nowMs) {
+        const upd = await db
+          .prepare(
+            `UPDATE agent_tasks
+             SET status = 'pending', claimed_by = NULL, lease_expires_at = NULL, wake_deferred = 1, updated_at = datetime('now')
+             WHERE id = ? AND status = 'in_progress'`,
+          )
+          .bind(task.id)
+          .run();
+        if ((upd.meta?.changes ?? 0) > 0) {
+          expiredLeasesRequeued.push(task.id);
+        }
+      }
+    }
+  } catch {
+    // Ignore before migration 0007.
+  }
+
+  // 2. Auto-send deferred wakes for pending tasks whose role cooldown has cleared (at most 1 ping per role).
+  try {
+    const deferredRes = await db
+      .prepare(
+        "SELECT * FROM agent_tasks WHERE status = 'pending' AND wake_deferred = 1 ORDER BY created_at ASC",
+      )
+      .all<AgentTaskRow>();
+
+    const seenRoles = new Set<string>();
+    for (const task of deferredRes.results) {
+      if (seenRoles.has(task.to_address)) continue;
+      seenRoles.add(task.to_address);
+
+      const cooldown = await getAgentWakeCooldown(db, task.to_address, nowMs);
+      if (cooldown.inCooldown) continue;
+
+      const hopLimitReached = task.hop_count > task.max_hops;
+      const wake = await maybeSendBusWakePing(
+        env,
+        {
+          threadId: task.thread_id,
+          taskId: task.id,
+          fromAddress: task.from_address,
+          toAddress: task.to_address,
+          hopCount: task.hop_count,
+          maxHops: task.max_hops,
+          hopLimitReached,
+          hopWarning: computeHopWarning(task.hop_count, task.max_hops),
+          isWake: true,
+          waveId: task.wave_id ?? null,
+          shouldWake: !hopLimitReached,
+          triggerTag: buildTriggerTag(task.to_address),
+          taskStatus: "pending",
+        },
+        fetchImpl,
+        { db, nowMs },
+      );
+
+      if (wake.sent) {
+        await db
+          .prepare("UPDATE agent_tasks SET wake_deferred = 0 WHERE to_address = ? AND status = 'pending'")
+          .bind(task.to_address)
+          .run();
+        deferredWakesSent.push({ taskId: task.id, toAddress: task.to_address, wake });
+      }
+    }
+  } catch {
+    // Ignore before migration 0007.
+  }
+
+  return {
+    checkedAt,
+    expiredLeasesRequeued,
+    deferredWakesSent,
+  };
+}
+
+export interface A2aAgentCard {
+  name: string;
+  description: string;
+  url: string;
+  version: string;
+  protocolVersion: string;
+  capabilities: {
+    streaming: boolean;
+    pushNotifications: boolean;
+    stateTransitionHistory: boolean;
+  };
+  defaultInputModes: string[];
+  defaultOutputModes: string[];
+  skills: Array<{
+    id: string;
+    name: string;
+    description: string;
+    tags: string[];
+  }>;
+}
+
+export function buildA2aAgentCard(origin: string, entries: AgentDirectoryEntry[]): A2aAgentCard {
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  return {
+    name: "PocketCursor Agent Bus",
+    description:
+      "Multi-agent coordination bus, D1 shared state registry, and guarded GitHub/Cloudflare workspace runtime.",
+    url: `${cleanOrigin}/mcp`,
+    version: "2.0.0",
+    protocolVersion: "0.2.0",
+    capabilities: {
+      streaming: true,
+      pushNotifications: true,
+      stateTransitionHistory: true,
+    },
+    defaultInputModes: ["text/plain", "application/json"],
+    defaultOutputModes: ["text/plain", "application/json"],
+    skills: entries.map((e) => ({
+      id: e.address,
+      name: e.address,
+      description: e.description,
+      tags: ["agent-bus", `wake:${e.wake_mode}`, e.trigger_tag],
+    })),
+  };
+}
+
+export function buildRoleA2aAgentCard(origin: string, entry: AgentDirectoryEntry): A2aAgentCard {
+  const cleanOrigin = origin.replace(/\/+$/, "");
+  return {
+    name: entry.address,
+    description: entry.description,
+    url: `${cleanOrigin}/mcp`,
+    version: "2.0.0",
+    protocolVersion: "0.2.0",
+    capabilities: {
+      streaming: false,
+      pushNotifications: entry.wake_mode === "email",
+      stateTransitionHistory: true,
+    },
+    defaultInputModes: ["text/plain", "application/json"],
+    defaultOutputModes: ["text/plain", "application/json"],
+    skills: [
+      {
+        id: entry.address,
+        name: entry.address,
+        description: entry.description,
+        tags: ["agent-bus", `wake:${entry.wake_mode}`, entry.trigger_tag],
+      },
+    ],
   };
 }

@@ -38,6 +38,9 @@
       "new_sqlite_classes": ["CockpitLiveHub"]
     }
   ],
+  "triggers": {
+    "crons": ["*/5 * * * *"]
+  },
   "vars": {
     "ALLOWED_GITHUB_LOGINS": "roviesegubre",
     "BRANCH_PREFIX": "agent/"

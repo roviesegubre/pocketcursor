@@ -5,6 +5,8 @@ import {
   GROUP_DEFAULT_MAX_HOPS,
   GROUP_HARD_MAX_HOPS,
   broadcastToAgentGroup,
+  buildA2aAgentCard,
+  buildRoleA2aAgentCard,
   buildTriggerTag,
   claimAgentTask,
   clampGroupMaxHops,
@@ -13,6 +15,7 @@ import {
   computeHopWarning,
   createAgentGroup,
   getAgentGroup,
+  getReviewPacket,
   getWaveStatus,
   repingAgentWave,
   listAgentDirectory,
@@ -24,6 +27,7 @@ import {
   readAgentThread,
   registerAgent,
   reviewAgentTask,
+  runAgentBusMaintenance,
   updateAgentGroup,
   type AgentDirectoryEntry,
   type AgentGroupArtifactRow,
@@ -43,6 +47,7 @@ export function createMockBusDb(): D1Database {
   const groupMembers = new Map<string, AgentGroupMemberRow>();
   const groupArtifacts = new Map<string, AgentGroupArtifactRow>();
   const groupWaves = new Map<string, AgentGroupWaveRow>();
+  const taskDependencies = new Set<string>(); // `${taskId}:${dependsOnTaskId}`
   let nextMsgId = 1;
 
   const makeStatement = (sql: string, params: unknown[] = []) => {
@@ -91,6 +96,7 @@ export function createMockBusDb(): D1Database {
             max_hops,
             requires_review,
             wave_id,
+            contract_json,
           ] = params as [
             string,
             string,
@@ -103,6 +109,7 @@ export function createMockBusDb(): D1Database {
             number,
             number,
             number | undefined,
+            string | null | undefined,
             string | null | undefined,
           ];
           tasks.set(id, {
@@ -122,6 +129,11 @@ export function createMockBusDb(): D1Database {
             reviewed_by: null,
             review_notes: null,
             wave_id: wave_id ?? null,
+            lease_expires_at: null,
+            wake_deferred: 0,
+            contract_json: contract_json ?? null,
+            result_json: null,
+            review_verdict: null,
             created_at: `2026-12-23T00:00:0${tasks.size}Z`,
             updated_at: "2026-12-23T00:00:00Z",
           });
@@ -152,8 +164,17 @@ export function createMockBusDb(): D1Database {
           });
           return { success: true, meta: { changes: 1 } };
         }
+        if (normalized.startsWith("INSERT OR IGNORE INTO agent_task_dependencies")) {
+          const [task_id, depends_on_task_id] = params as [string, string];
+          taskDependencies.add(`${task_id}:${depends_on_task_id}`);
+          return { success: true, meta: { changes: 1 } };
+        }
         if (normalized.startsWith("UPDATE agent_tasks SET status = 'in_progress'")) {
-          const [claimed_by, id, to_address] = params as [string, string, string];
+          const hasLease = normalized.includes("lease_expires_at = ?");
+          const claimed_by = params[0] as string;
+          const lease_expires_at = hasLease ? (params[1] as string | null) : null;
+          const id = (hasLease ? params[2] : params[1]) as string;
+          const to_address = (hasLease ? params[3] : params[2]) as string;
           const existing = tasks.get(id);
           if (
             !existing ||
@@ -164,20 +185,50 @@ export function createMockBusDb(): D1Database {
           }
           existing.status = "in_progress";
           existing.claimed_by = claimed_by;
+          existing.lease_expires_at = lease_expires_at;
+          existing.wake_deferred = 0;
           return { success: true, meta: { changes: 1 } };
         }
         if (normalized.startsWith("UPDATE agent_tasks SET status = ?, result_summary = ?")) {
-          const [status, result_summary, id] = params as [
-            AgentTaskRow["status"],
-            string,
-            string,
-          ];
+          const hasResultJson = normalized.includes("result_json =");
+          const status = params[0] as AgentTaskRow["status"];
+          const result_summary = params[1] as string;
+          const result_json = hasResultJson ? (params[2] as string | null) : null;
+          const id = (hasResultJson ? params[3] : params[2]) as string;
           const existing = tasks.get(id);
           if (!existing) {
             return { success: true, meta: { changes: 0 } };
           }
           existing.status = status;
           existing.result_summary = result_summary;
+          if (result_json !== null) existing.result_json = result_json;
+          existing.lease_expires_at = null;
+          existing.wake_deferred = 0;
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("UPDATE agent_tasks SET wake_deferred = 1")) {
+          const [id] = params as [string];
+          const existing = tasks.get(id);
+          if (!existing) return { success: true, meta: { changes: 0 } };
+          existing.wake_deferred = 1;
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("UPDATE agent_tasks SET wake_deferred = 0 WHERE to_address = ?")) {
+          const [to_address] = params as [string];
+          let changes = 0;
+          for (const t of tasks.values()) {
+            if (t.to_address === to_address && t.status === "pending") {
+              t.wake_deferred = 0;
+              changes += 1;
+            }
+          }
+          return { success: true, meta: { changes } };
+        }
+        if (normalized.startsWith("UPDATE agent_tasks SET wake_deferred = 0 WHERE id = ?")) {
+          const [id] = params as [string];
+          const existing = tasks.get(id);
+          if (!existing) return { success: true, meta: { changes: 0 } };
+          existing.wake_deferred = 0;
           return { success: true, meta: { changes: 1 } };
         }
         if (normalized.startsWith("INSERT INTO agent_groups")) {
@@ -232,6 +283,40 @@ export function createMockBusDb(): D1Database {
           existing.status = "done";
           existing.reviewed_by = reviewed_by;
           existing.review_notes = review_notes;
+          existing.review_verdict = "approve";
+          existing.lease_expires_at = null;
+          existing.wake_deferred = 0;
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("UPDATE agent_tasks SET status = ?, reviewed_by = ?")) {
+          const hasVerdict = normalized.includes("review_verdict = ?");
+          const status = params[0] as AgentTaskRow["status"];
+          const reviewed_by = params[1] as string;
+          const review_notes = params[2] as string;
+          const review_verdict = hasVerdict ? (params[3] as AgentTaskRow["review_verdict"]) : null;
+          const id = (hasVerdict ? params[4] : params[3]) as string;
+          const existing = tasks.get(id);
+          if (!existing) return { success: true, meta: { changes: 0 } };
+          existing.status = status;
+          existing.reviewed_by = reviewed_by;
+          existing.review_notes = review_notes;
+          if (review_verdict) existing.review_verdict = review_verdict;
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (
+          normalized.startsWith(
+            "UPDATE agent_tasks SET status = 'pending', claimed_by = NULL, lease_expires_at = NULL, wake_deferred = 1",
+          )
+        ) {
+          const [id] = params as [string];
+          const existing = tasks.get(id);
+          if (!existing || existing.status !== "in_progress") {
+            return { success: true, meta: { changes: 0 } };
+          }
+          existing.status = "pending";
+          existing.claimed_by = null;
+          existing.lease_expires_at = null;
+          existing.wake_deferred = 1;
           return { success: true, meta: { changes: 1 } };
         }
         if (normalized.startsWith("UPDATE agent_tasks SET status = 'pending', claimed_by = NULL")) {
@@ -240,21 +325,26 @@ export function createMockBusDb(): D1Database {
           if (!existing) return { success: true, meta: { changes: 0 } };
           existing.status = "pending";
           existing.claimed_by = null;
+          existing.lease_expires_at = null;
           existing.reviewed_by = reviewed_by;
           existing.review_notes = review_notes;
+          existing.review_verdict = "request_changes";
           return { success: true, meta: { changes: 1 } };
         }
         if (normalized.startsWith("INSERT INTO agent_group_artifacts")) {
-          const [id, group_id, artifact_key, kind, title, uri, summary, pinned_by] = params as [
-            string,
-            string,
-            string,
-            AgentGroupArtifactRow["kind"],
-            string,
-            string,
-            string | null,
-            string,
-          ];
+          const [id, group_id, artifact_key, kind, title, uri, summary, pinned_by, version, owner_address] =
+            params as [
+              string,
+              string,
+              string,
+              AgentGroupArtifactRow["kind"],
+              string,
+              string,
+              string | null,
+              string,
+              number | undefined,
+              string | null | undefined,
+            ];
           const mapKey = `${group_id}:${artifact_key}`;
           const prev = groupArtifacts.get(mapKey);
           groupArtifacts.set(mapKey, {
@@ -266,6 +356,8 @@ export function createMockBusDb(): D1Database {
             uri,
             summary,
             pinned_by,
+            version: version ?? (prev?.version ?? 0) + 1,
+            owner_address: owner_address !== undefined ? owner_address : (prev?.owner_address ?? null),
             updated_at: "2026-12-25T00:02:00Z",
           });
           return { success: true, meta: { changes: 1 } };
@@ -292,8 +384,15 @@ export function createMockBusDb(): D1Database {
           return { success: true, meta: { changes: 1 } };
         }
         if (normalized.startsWith("INSERT INTO agent_group_waves")) {
-          const [wave_id, group_id, thread_id, coordinator_address, title, on_wave_complete_wake] =
-            params as [string, string, string, string, string | null, number];
+          const [
+            wave_id,
+            group_id,
+            thread_id,
+            coordinator_address,
+            title,
+            on_wave_complete_wake,
+            prompt_body,
+          ] = params as [string, string, string, string, string | null, number, string | null | undefined];
           const prev = groupWaves.get(wave_id);
           groupWaves.set(wave_id, {
             wave_id,
@@ -303,6 +402,7 @@ export function createMockBusDb(): D1Database {
             title: title ?? prev?.title ?? null,
             on_wave_complete_wake,
             coordinator_notified_at: prev?.coordinator_notified_at ?? null,
+            prompt_body: prompt_body ?? prev?.prompt_body ?? null,
             created_at: "2026-12-25T00:03:00Z",
           });
           return { success: true, meta: { changes: 1 } };
@@ -365,7 +465,11 @@ export function createMockBusDb(): D1Database {
           const [id] = params as [string];
           return (groups.get(id) ?? null) as T | null;
         }
-        if (normalized.startsWith("SELECT * FROM agent_groups WHERE thread_id = ?")) {
+        if (
+          normalized.startsWith("SELECT * FROM agent_groups WHERE thread_id = ?") ||
+          normalized.startsWith("SELECT id FROM agent_groups WHERE thread_id = ?") ||
+          normalized.startsWith("SELECT id, goal FROM agent_groups WHERE thread_id = ?")
+        ) {
           const [threadId] = params as [string];
           const found = [...groups.values()].find((g) => g.thread_id === threadId) ?? null;
           return found as T | null;
@@ -481,6 +585,42 @@ export function createMockBusDb(): D1Database {
         if (normalized.includes("FROM agent_group_artifacts WHERE group_id = ?")) {
           const [group_id] = params as [string];
           const results = [...groupArtifacts.values()].filter((a) => a.group_id === group_id);
+          return { results: results as T[] };
+        }
+        if (normalized.startsWith("SELECT depends_on_task_id FROM agent_task_dependencies WHERE task_id = ?")) {
+          const [task_id] = params as [string];
+          const results = [...taskDependencies]
+            .filter((k) => k.startsWith(`${task_id}:`))
+            .map((k) => ({ depends_on_task_id: k.slice(task_id.length + 1) }));
+          return { results: results as T[] };
+        }
+        if (normalized.includes("INNER JOIN agent_task_dependencies d ON d.task_id = t.id")) {
+          const [parentId] = params as [string];
+          const childIds = new Set(
+            [...taskDependencies]
+              .filter((k) => k.endsWith(`:${parentId}`))
+              .map((k) => k.slice(0, k.length - parentId.length - 1)),
+          );
+          const results = [...tasks.values()].filter(
+            (t) => childIds.has(t.id) && t.status === "blocked",
+          );
+          return { results: results as T[] };
+        }
+        if (normalized.startsWith("SELECT * FROM agent_group_waves WHERE thread_id = ?")) {
+          const [threadId] = params as [string];
+          const results = [...groupWaves.values()].filter((w) => w.thread_id === threadId);
+          return { results: results as T[] };
+        }
+        if (normalized.includes("FROM agent_tasks WHERE status = 'in_progress' AND lease_expires_at IS NOT NULL")) {
+          const results = [...tasks.values()].filter(
+            (t) => t.status === "in_progress" && t.lease_expires_at !== null && t.lease_expires_at !== undefined,
+          );
+          return { results: results as T[] };
+        }
+        if (normalized.includes("FROM agent_tasks WHERE status = 'pending' AND wake_deferred = 1")) {
+          const results = [...tasks.values()].filter(
+            (t) => t.status === "pending" && t.wake_deferred === 1,
+          );
           return { results: results as T[] };
         }
         throw new Error(`Unhandled all SQL: ${normalized}`);
@@ -1398,5 +1538,330 @@ describe("Grouped Agent Bus Field Review Fixes (Waves, Quorum & Silent Hops)", (
     expect(repingForced.sentCount).toBe(1);
     expect(sentPayloads).toHaveLength(2);
     expect((await getWaveStatus(db, "w-2")).totalTasks).toBe(1);
+  });
+});
+
+describe("Agent Bus v2 Upgrades (6 architectural improvements)", () => {
+  it("1. deduplicates wave prompts in compact thread reads with cursor/limit pagination and pinnedArtifacts", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, { address: "lead", description: "Lead", wakeMode: "manual" });
+    await registerAgent(db, { address: "dev-a", description: "Dev A", wakeMode: "manual" });
+    await registerAgent(db, { address: "dev-b", description: "Dev B", wakeMode: "manual" });
+    await registerAgent(db, { address: "dev-c", description: "Dev C", wakeMode: "manual" });
+
+    const group = await createAgentGroup(db, {
+      id: "compact-team",
+      name: "Compact Team",
+      goal: "Test compact reads",
+      coordinatorAddress: "lead",
+      members: [
+        { address: "lead", roleInGroup: "lead" },
+        { address: "dev-a", roleInGroup: "member" },
+        { address: "dev-b", roleInGroup: "member" },
+        { address: "dev-c", roleInGroup: "member" },
+      ],
+    });
+
+    await pinGroupArtifact(db, {
+      groupId: group.id,
+      key: "spec",
+      kind: "spec",
+      title: "v2 Spec",
+      uri: "https://example.com/spec",
+      pinnedBy: "lead",
+    });
+
+    const longPrompt = "A".repeat(400);
+    const bcast = await broadcastToAgentGroup(db, {} as Env, {
+      groupId: group.id,
+      fromAddress: "lead",
+      waveId: "wave-compact-1",
+      title: "Sprint Brief",
+      body: longPrompt,
+      wake: false,
+    });
+
+    const page1 = await readAgentThread(db, group.thread_id, undefined, {
+      compact: true,
+      limit: 2,
+      cursor: 0,
+    });
+    expect(page1.compact).toBe(true);
+    expect(page1.totalMessages).toBe(3);
+    expect(page1.messages).toHaveLength(2);
+    expect(page1.nextCursor).toBe(2);
+    expect(page1.wavePrompts?.[bcast.waveId]).toContain(longPrompt);
+    expect(page1.messages[0]?.body).toContain("wavePrompts[");
+    expect(page1.tasks[0]?.payload).toContain("wavePrompts[");
+    expect(page1.pinnedArtifacts).toHaveLength(1);
+    expect(page1.pinnedArtifacts?.[0]?.artifact_key).toBe("spec");
+
+    const page2 = await readAgentThread(db, group.thread_id, undefined, {
+      compact: true,
+      limit: 2,
+      cursor: page1.nextCursor ?? 0,
+    });
+    expect(page2.messages).toHaveLength(1);
+    expect(page2.nextCursor).toBeNull();
+  });
+
+  it("2. re-queues expired in_progress task leases and auto-sends deferred wakes once cooldown clears", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, { address: "worker-1", description: "Worker 1", wakeMode: "email" });
+
+    const posted = await postAgentMessage(db, {
+      fromAddress: "human",
+      toAddress: "worker-1",
+      title: "Leased task",
+      body: "Do work with short lease",
+      createTask: true,
+    });
+    expect(posted.taskId).toBeTruthy();
+
+    const claimed = await claimAgentTask(db, {
+      claimedBy: "worker-1",
+      taskId: posted.taskId ?? undefined,
+      leaseTtlSec: 60,
+    });
+    expect(claimed.claimed).toBe(true);
+    expect(claimed.task?.lease_expires_at).toBeTruthy();
+
+    const wakeCalls: string[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      wakeCalls.push(typeof init?.body === "string" ? init.body : "");
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const fakeEnv = {
+      BUS_WAKE_WEBHOOK_URL: "https://script.google.com/macros/s/fake/exec",
+      BUS_WAKE_WEBHOOK_SECRET: "secret",
+    } as unknown as Env;
+
+    // Run maintenance 2 minutes in the future (past 60s lease)
+    const futureMs = Date.now() + 120_000;
+    const maint = await runAgentBusMaintenance(db, fakeEnv, mockFetch, futureMs);
+    expect(maint.expiredLeasesRequeued).toContain(posted.taskId);
+    expect(maint.deferredWakesSent).toHaveLength(1);
+    expect(maint.deferredWakesSent[0]?.taskId).toBe(posted.taskId);
+    expect(wakeCalls).toHaveLength(1);
+  });
+
+  it("3. attaches SOP template contracts, stores resultJson, and handles block & abstain review verdicts", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, { address: "lead", description: "Lead", wakeMode: "manual" });
+    await registerAgent(db, { address: "coder", description: "Coder", wakeMode: "manual" });
+    await registerAgent(db, { address: "auditor", description: "Auditor", wakeMode: "manual" });
+
+    const group = await createAgentGroup(db, {
+      id: "contract-team",
+      name: "Contract Team",
+      goal: "Verify contracts and verdicts",
+      coordinatorAddress: "lead",
+      members: [
+        { address: "lead", roleInGroup: "lead" },
+        { address: "coder", roleInGroup: "member" },
+        { address: "auditor", roleInGroup: "reviewer" },
+      ],
+    });
+
+    const posted = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "coder",
+      threadId: group.thread_id,
+      title: "Audit PR #42",
+      body: "Run PR audit",
+      sopTemplate: "pr-audit",
+      contract: { objective: "Audit PR #42 for security" },
+      requiresReview: true,
+      wake: false,
+    });
+    expect(posted.contract?.sopTemplate).toBe("pr-audit");
+    expect(posted.contract?.objective).toBe("Audit PR #42 for security");
+
+    const completed = await completeAgentTask(db, {
+      taskId: posted.taskId ?? "",
+      resultSummary: "Audit complete with 1 P0 finding",
+      resultJson: { verdict: "block", findings: [{ severity: "P0", issue: "XSS" }] },
+    });
+    expect(completed.status).toBe("pending_review");
+    expect(completed.result_json).toContain("XSS");
+
+    // Abstain keeps task in pending_review
+    const abstained = await reviewAgentTask(db, {
+      taskId: posted.taskId ?? "",
+      reviewerAddress: "auditor",
+      verdict: "abstain",
+      notes: "Conflict of interest, deferring to lead",
+    });
+    expect(abstained.verdict).toBe("abstain");
+    expect(abstained.task.status).toBe("pending_review");
+
+    // Block escalates task to needs_human
+    const blocked = await reviewAgentTask(db, {
+      taskId: posted.taskId ?? "",
+      reviewerAddress: "lead",
+      verdict: "block",
+      notes: "Blocking release due to P0 XSS",
+    });
+    expect(blocked.verdict).toBe("block");
+    expect(blocked.task.status).toBe("needs_human");
+  });
+
+  it("4. enforces artifact optimistic locking (409) & owner enforcement (403) and returns isolated review packets", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, { address: "lead", description: "Lead", wakeMode: "manual" });
+    await registerAgent(db, { address: "dev", description: "Dev", wakeMode: "manual" });
+    await registerAgent(db, { address: "other", description: "Other", wakeMode: "manual" });
+
+    const group = await createAgentGroup(db, {
+      id: "artifact-team",
+      name: "Artifact Team",
+      goal: "Ship v2 safely",
+      coordinatorAddress: "lead",
+      members: [
+        { address: "lead", roleInGroup: "lead" },
+        { address: "dev", roleInGroup: "member" },
+        { address: "other", roleInGroup: "member" },
+      ],
+    });
+
+    const v1 = await pinGroupArtifact(db, {
+      groupId: group.id,
+      key: "release-pr",
+      kind: "pr",
+      title: "PR #22",
+      uri: "https://github.com/roviesegubre/pocketcursor/pull/22",
+      pinnedBy: "dev",
+      ownerAddress: "dev",
+    });
+    expect(v1.version).toBe(1);
+    expect(v1.owner_address).toBe("dev");
+
+    // Non-owner member rejected with 403
+    await expect(
+      pinGroupArtifact(db, {
+        groupId: group.id,
+        key: "release-pr",
+        title: "Hijack",
+        uri: "https://github.com/roviesegubre/pocketcursor/pull/99",
+        pinnedBy: "other",
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+
+    // Owner updates with matching expectedVersion -> version 2
+    const v2 = await pinGroupArtifact(db, {
+      groupId: group.id,
+      key: "release-pr",
+      title: "PR #22 (updated)",
+      uri: "https://github.com/roviesegubre/pocketcursor/pull/22",
+      pinnedBy: "dev",
+      expectedVersion: 1,
+    });
+    expect(v2.version).toBe(2);
+
+    // Stale expectedVersion rejected with 409
+    await expect(
+      pinGroupArtifact(db, {
+        groupId: group.id,
+        key: "release-pr",
+        title: "Stale write",
+        uri: "https://github.com/roviesegubre/pocketcursor/pull/22",
+        pinnedBy: "dev",
+        expectedVersion: 1,
+      }),
+    ).rejects.toMatchObject({ status: 409 });
+
+    // Isolated verifier packet contains only task + contract + result + goal + pinnedArtifacts
+    const task = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "dev",
+      threadId: group.thread_id,
+      title: "Implement feature",
+      body: "Implement v2",
+      sopTemplate: "research-synthesis",
+      wake: false,
+    });
+    const packet = await getReviewPacket(db, task.taskId ?? "");
+    expect(packet.taskId).toBe(task.taskId);
+    expect(packet.groupGoal).toBe("Ship v2 safely");
+    expect(packet.contract?.sopTemplate).toBe("research-synthesis");
+    expect(packet.pinnedArtifacts).toHaveLength(1);
+    expect(packet.pinnedArtifacts[0]?.version).toBe(2);
+  });
+
+  it("5. keeps multi-parent DAG child blocked until ALL parent tasks complete", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, { address: "role-a", description: "Role A", wakeMode: "manual" });
+    await registerAgent(db, { address: "role-b", description: "Role B", wakeMode: "manual" });
+    await registerAgent(db, { address: "role-c", description: "Role C", wakeMode: "manual" });
+
+    const parentA = await postAgentMessage(db, {
+      fromAddress: "human",
+      toAddress: "role-a",
+      title: "Parent A",
+      body: "Part A",
+      wake: false,
+    });
+    const parentB = await postAgentMessage(db, {
+      fromAddress: "human",
+      toAddress: "role-b",
+      threadId: parentA.threadId,
+      title: "Parent B",
+      body: "Part B",
+      wake: false,
+    });
+
+    const child = await postAgentMessage(db, {
+      fromAddress: "human",
+      toAddress: "role-c",
+      threadId: parentA.threadId,
+      title: "Merge A + B",
+      body: "Synthesize A and B",
+      dependsOnIds: [parentA.taskId ?? "", parentB.taskId ?? ""],
+      wake: false,
+    });
+    expect(child.taskStatus).toBe("blocked");
+    expect(child.dependsOnIds).toEqual([parentA.taskId, parentB.taskId]);
+
+    // Completing only parentA must NOT unblock child
+    const doneA = await completeAgentTask(db, {
+      taskId: parentA.taskId ?? "",
+      resultSummary: "A done",
+    });
+    expect(doneA.unblockedDependents).toHaveLength(0);
+
+    // Completing parentB now unblocks child
+    const doneB = await completeAgentTask(db, {
+      taskId: parentB.taskId ?? "",
+      resultSummary: "B done",
+    });
+    expect(doneB.unblockedDependents).toHaveLength(1);
+    expect(doneB.unblockedDependents[0]?.taskId).toBe(child.taskId);
+  });
+
+  it("6. builds valid A2A Agent Cards for the full directory and individual roles", () => {
+    const entries: AgentDirectoryEntry[] = [
+      {
+        address: "pocketcursor-architect",
+        description: "System architect for PocketCursor",
+        wake_mode: "email",
+        trigger_tag: "[PC-BUS] to:pocketcursor-architect",
+        updated_at: "2026-12-25T00:00:00Z",
+      },
+    ];
+    const hubCard = buildA2aAgentCard("https://pocketcursor.example.workers.dev", entries);
+    expect(hubCard.name).toBe("PocketCursor Agent Bus");
+    expect(hubCard.url).toBe("https://pocketcursor.example.workers.dev/mcp");
+    expect(hubCard.skills).toHaveLength(1);
+    expect(hubCard.skills[0]?.id).toBe("pocketcursor-architect");
+
+    const roleCard = buildRoleA2aAgentCard(
+      "https://pocketcursor.example.workers.dev",
+      entries[0]!,
+    );
+    expect(roleCard.name).toContain("pocketcursor-architect");
+    expect(roleCard.skills[0]?.tags).toContain("wake:email");
   });
 });

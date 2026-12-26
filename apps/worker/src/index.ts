@@ -2,11 +2,15 @@ import OAuthProvider from "@cloudflare/workers-oauth-provider";
 import {
   AgentBusError,
   broadcastToAgentGroup,
+  buildA2aAgentCard,
+  buildRoleA2aAgentCard,
   createAgentGroup,
   getAgentBusOverview,
   getAgentGroup,
+  getReviewPacket,
   getWaveStatus,
   repingAgentWave,
+  listAgentDirectory,
   listAgentGroups,
   listGroupArtifacts,
   maybeSendBusWakePing,
@@ -15,10 +19,14 @@ import {
   registerAgent,
   requireBusDb,
   reviewAgentTask,
+  runAgentBusMaintenance,
   updateAgentGroup,
   type AgentGroupStatus,
   type GroupArtifactKind,
   type GroupMemberRole,
+  type ReviewVerdict,
+  type SopTemplateName,
+  type TaskContract,
   type WakeMode,
 } from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode, type AgentMode } from "./agent-mode";
@@ -159,6 +167,10 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           title?: string;
           body?: string;
           maxHops?: number;
+          dependsOn?: string;
+          dependsOnIds?: string[];
+          contract?: TaskContract;
+          sopTemplate?: SopTemplateName;
           createTask?: boolean;
           requiresReview?: boolean;
           wake?: boolean;
@@ -174,6 +186,10 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           title: body.title,
           body: body.body ?? "",
           maxHops: body.maxHops,
+          dependsOn: body.dependsOn,
+          dependsOnIds: body.dependsOnIds,
+          contract: body.contract,
+          sopTemplate: body.sopTemplate,
           createTask: body.createTask,
           requiresReview: body.requiresReview,
           wake: body.wake,
@@ -261,6 +277,8 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             uri?: string;
             summary?: string;
             pinnedBy?: string;
+            expectedVersion?: number;
+            ownerAddress?: string;
           };
           const artifact = await pinGroupArtifact(db, {
             groupId,
@@ -270,6 +288,8 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             uri: body.uri ?? "",
             summary: body.summary,
             pinnedBy: body.pinnedBy ?? "human",
+            expectedVersion: body.expectedVersion,
+            ownerAddress: body.ownerAddress,
           });
           return Response.json(artifact, { status: 201 });
         }
@@ -296,6 +316,9 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             requiresReview?: boolean;
             wake?: boolean;
             dependsOn?: string;
+            dependsOnIds?: string[];
+            contract?: TaskContract;
+            sopTemplate?: SopTemplateName;
             repo?: string;
             branch?: string;
             prNumber?: number;
@@ -313,6 +336,9 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             requiresReview: body.requiresReview,
             wake: body.wake,
             dependsOn: body.dependsOn,
+            dependsOnIds: body.dependsOnIds,
+            contract: body.contract,
+            sopTemplate: body.sopTemplate,
             repo: body.repo,
             branch: body.branch,
             prNumber: body.prNumber,
@@ -371,6 +397,7 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
         const body = (await request.json()) as {
           reviewerAddress?: string;
           decision?: "approve" | "request_changes";
+          verdict?: ReviewVerdict;
           notes?: string;
           wake?: boolean;
         };
@@ -379,7 +406,8 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           {
             taskId: reviewMatch[1],
             reviewerAddress: body.reviewerAddress ?? "human",
-            decision: body.decision === "request_changes" ? "request_changes" : "approve",
+            decision: body.decision,
+            verdict: body.verdict,
             notes: body.notes ?? "",
             wake: body.wake,
           },
@@ -391,6 +419,35 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           return Response.json({ error: err.message }, { status: err.status });
         }
         return Response.json({ error: "Task review operation failed" }, { status: 500 });
+      }
+    }
+
+    const reviewPacketMatch = url.pathname.match(
+      /^\/api\/bus\/tasks\/([a-z0-9_-]+)\/review-packet$/i,
+    );
+    if (request.method === "GET" && reviewPacketMatch && reviewPacketMatch[1]) {
+      try {
+        const db = requireBusDb(env);
+        const packet = await getReviewPacket(db, reviewPacketMatch[1]);
+        return Response.json(packet);
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Review packet lookup failed" }, { status: 500 });
+      }
+    }
+
+    if (request.method === "POST" && url.pathname === "/api/bus/maintenance") {
+      try {
+        const db = requireBusDb(env);
+        const result = await runAgentBusMaintenance(db, env);
+        return Response.json(result);
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Agent Bus maintenance failed" }, { status: 500 });
       }
     }
 
@@ -549,6 +606,28 @@ export default {
       );
     }
 
+    // A2A (Agent-to-Agent) public read-only discovery cards.
+    if (request.method === "GET" && url.pathname === "/.well-known/agent.json") {
+      const entries = env.COCKPIT_DB ? await listAgentDirectory(env.COCKPIT_DB) : [];
+      return withMcpCors(Response.json(buildA2aAgentCard(url.origin, entries)));
+    }
+
+    const a2aRoleMatch = url.pathname.match(/^\/\.well-known\/agents\/([a-z0-9_-]+)\.json$/i);
+    if (request.method === "GET" && a2aRoleMatch && a2aRoleMatch[1]) {
+      if (!env.COCKPIT_DB) {
+        return withMcpCors(Response.json({ error: "Agent directory not configured" }, { status: 404 }));
+      }
+      const targetAddr = a2aRoleMatch[1].toLowerCase();
+      const entries = await listAgentDirectory(env.COCKPIT_DB);
+      const entry = entries.find((e) => e.address.toLowerCase() === targetAddr);
+      if (!entry) {
+        return withMcpCors(
+          Response.json({ error: `Agent '${targetAddr}' not found` }, { status: 404 }),
+        );
+      }
+      return withMcpCors(Response.json(buildRoleA2aAgentCard(url.origin, entry)));
+    }
+
     const provider = new OAuthProvider({
       apiHandlers: {
         "/mcp": MCP_API_HANDLER,
@@ -567,5 +646,11 @@ export default {
     });
     const response = await provider.fetch(request, env, ctx);
     return isMcpOrDiscoveryPath(url.pathname) ? withMcpCors(response) : response;
+  },
+  async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
+    if (!env.COCKPIT_DB) return;
+    ctx.waitUntil(
+      runAgentBusMaintenance(env.COCKPIT_DB, env).then(() => undefined),
+    );
   },
 } satisfies ExportedHandler<Env>;
