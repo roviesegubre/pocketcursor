@@ -12,6 +12,7 @@ import {
   computeHopWarning,
   createAgentGroup,
   getAgentGroup,
+  getWaveStatus,
   listAgentDirectory,
   listAgentGroups,
   maybeSendBusWakePing,
@@ -26,6 +27,7 @@ import {
   type AgentGroupArtifactRow,
   type AgentGroupMemberRow,
   type AgentGroupRow,
+  type AgentGroupWaveRow,
   type AgentMessageRow,
   type AgentTaskRow,
 } from "../src/agent-bus";
@@ -38,6 +40,7 @@ export function createMockBusDb(): D1Database {
   const groups = new Map<string, AgentGroupRow>();
   const groupMembers = new Map<string, AgentGroupMemberRow>();
   const groupArtifacts = new Map<string, AgentGroupArtifactRow>();
+  const groupWaves = new Map<string, AgentGroupWaveRow>();
   let nextMsgId = 1;
 
   const makeStatement = (sql: string, params: unknown[] = []) => {
@@ -76,6 +79,7 @@ export function createMockBusDb(): D1Database {
             hop_count,
             max_hops,
             requires_review,
+            wave_id,
           ] = params as [
             string,
             string,
@@ -88,6 +92,7 @@ export function createMockBusDb(): D1Database {
             number,
             number,
             number | undefined,
+            string | null | undefined,
           ];
           tasks.set(id, {
             id,
@@ -105,19 +110,22 @@ export function createMockBusDb(): D1Database {
             requires_review: requires_review ?? 0,
             reviewed_by: null,
             review_notes: null,
+            wave_id: wave_id ?? null,
             created_at: `2026-12-23T00:00:0${tasks.size}Z`,
             updated_at: "2026-12-23T00:00:00Z",
           });
           return { success: true, meta: { changes: 1 } };
         }
         if (normalized.startsWith("INSERT INTO agent_messages")) {
-          const [thread_id, task_id, from_address, to_address, body, hop_count] = params as [
+          const [thread_id, task_id, from_address, to_address, body, hop_count, wave_id, is_wake] = params as [
             string,
             string | null,
             string,
             string,
             string,
             number,
+            string | null | undefined,
+            number | undefined,
           ];
           messages.push({
             id: nextMsgId++,
@@ -127,6 +135,8 @@ export function createMockBusDb(): D1Database {
             to_address,
             body,
             hop_count,
+            wave_id: wave_id ?? null,
+            is_wake: is_wake ?? 1,
             created_at: "2026-12-23T00:00:00Z",
           });
           return { success: true, meta: { changes: 1 } };
@@ -270,6 +280,31 @@ export function createMockBusDb(): D1Database {
           existing.updated_at = "2026-12-25T00:01:00Z";
           return { success: true, meta: { changes: 1 } };
         }
+        if (normalized.startsWith("INSERT INTO agent_group_waves")) {
+          const [wave_id, group_id, thread_id, coordinator_address, title, on_wave_complete_wake] =
+            params as [string, string, string, string, string | null, number];
+          const prev = groupWaves.get(wave_id);
+          groupWaves.set(wave_id, {
+            wave_id,
+            group_id,
+            thread_id,
+            coordinator_address,
+            title: title ?? prev?.title ?? null,
+            on_wave_complete_wake,
+            coordinator_notified_at: prev?.coordinator_notified_at ?? null,
+            created_at: "2026-12-25T00:03:00Z",
+          });
+          return { success: true, meta: { changes: 1 } };
+        }
+        if (normalized.startsWith("UPDATE agent_group_waves SET coordinator_notified_at =")) {
+          const [wave_id] = params as [string];
+          const existing = groupWaves.get(wave_id);
+          if (!existing || existing.coordinator_notified_at) {
+            return { success: true, meta: { changes: 0 } };
+          }
+          existing.coordinator_notified_at = "2026-12-25T00:04:00Z";
+          return { success: true, meta: { changes: 1 } };
+        }
         if (normalized.startsWith("DELETE FROM agent_group_members")) {
           const [group_id, agent_address] = params as [string, string];
           const deleted = groupMembers.delete(`${group_id}:${agent_address}`);
@@ -284,7 +319,9 @@ export function createMockBusDb(): D1Database {
         }
         if (normalized.startsWith("SELECT MAX(hop_count)")) {
           const [threadId] = params as [string];
-          const threadMsgs = messages.filter((m) => m.thread_id === threadId);
+          const threadMsgs = messages.filter(
+            (m) => m.thread_id === threadId && (normalized.includes("is_wake = 1") ? m.is_wake !== 0 : true),
+          );
           const maxHop = threadMsgs.reduce((acc, m) => Math.max(acc, m.hop_count), 0);
           return { max_hop: threadMsgs.length > 0 ? maxHop : null } as T;
         }
@@ -296,6 +333,22 @@ export function createMockBusDb(): D1Database {
         if (normalized.startsWith("SELECT * FROM agent_tasks WHERE id = ?")) {
           const [id] = params as [string];
           return (tasks.get(id) ?? null) as T | null;
+        }
+        if (normalized.startsWith("SELECT max_hops FROM agent_groups WHERE thread_id = ?")) {
+          const [threadId] = params as [string];
+          const found = [...groups.values()].find((g) => g.thread_id === threadId);
+          return (found ? { max_hops: found.max_hops } : null) as T | null;
+        }
+        if (normalized.startsWith("SELECT * FROM agent_group_waves WHERE wave_id = ?")) {
+          const [waveId] = params as [string];
+          return (groupWaves.get(waveId) ?? null) as T | null;
+        }
+        if (normalized.startsWith("SELECT COUNT(*) AS remaining FROM agent_tasks WHERE wave_id = ?")) {
+          const [waveId] = params as [string];
+          const remaining = [...tasks.values()].filter(
+            (t) => t.wave_id === waveId && t.status !== "done",
+          ).length;
+          return { remaining } as T;
         }
         if (normalized.startsWith("SELECT * FROM agent_groups WHERE id = ?")) {
           const [id] = params as [string];
@@ -339,9 +392,26 @@ export function createMockBusDb(): D1Database {
           );
           return { results: results as T[] };
         }
+        if (normalized.includes("FROM agent_tasks WHERE thread_id = ? AND wave_id = ?")) {
+          const [threadId, waveId] = params as [string, string];
+          const results = [...tasks.values()].filter(
+            (t) => t.thread_id === threadId && t.wave_id === waveId,
+          );
+          return { results: results as T[] };
+        }
         if (normalized.includes("FROM agent_tasks WHERE thread_id = ?")) {
           const [threadId] = params as [string];
           const results = [...tasks.values()].filter((t) => t.thread_id === threadId);
+          return { results: results as T[] };
+        }
+        if (normalized.includes("FROM agent_tasks WHERE wave_id = ? ORDER BY")) {
+          const [waveId] = params as [string];
+          const results = [...tasks.values()].filter((t) => t.wave_id === waveId);
+          return { results: results as T[] };
+        }
+        if (normalized.includes("FROM agent_messages WHERE thread_id = ? AND wave_id = ?")) {
+          const [threadId, waveId] = params as [string, string];
+          const results = messages.filter((m) => m.thread_id === threadId && m.wave_id === waveId);
           return { results: results as T[] };
         }
         if (normalized.includes("FROM agent_messages WHERE thread_id = ?")) {
@@ -536,6 +606,7 @@ describe("Agent Bus address & hop guardrails", () => {
       hopCount: 1,
       maxHops: 3,
       hopLimitReached: false,
+      isWake: true,
       shouldWake: true,
       triggerTag: "[PC-BUS] to:coder",
       taskStatus: "pending" as const,
@@ -805,14 +876,15 @@ describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
     expect(wave1.deliveries).toHaveLength(5);
     expect(wave1.deliveries.every((d) => d.posted.hopCount === 1)).toBe(true);
 
-    // Advance to wave 4 of 5 (80% threshold -> soft warning!)
-    await broadcastToAgentGroup(db, env, { groupId: "inkdrop-org", fromAddress: "ceo-architect", body: "Wave 2", createTasks: false });
-    await broadcastToAgentGroup(db, env, { groupId: "inkdrop-org", fromAddress: "ceo-architect", body: "Wave 3", createTasks: false });
+    // Advance to wave 4 of 5 with wake: true (80% threshold -> soft warning!)
+    await broadcastToAgentGroup(db, env, { groupId: "inkdrop-org", fromAddress: "ceo-architect", body: "Wave 2", createTasks: false, wake: true });
+    await broadcastToAgentGroup(db, env, { groupId: "inkdrop-org", fromAddress: "ceo-architect", body: "Wave 3", createTasks: false, wake: true });
     const wave4 = await broadcastToAgentGroup(db, env, {
       groupId: "inkdrop-org",
       fromAddress: "ceo-architect",
       body: "Wave 4 status check",
       createTasks: false,
+      wake: true,
     });
     expect(wave4.waveHopCount).toBe(4);
     expect(wave4.hopWarning).toContain("4/5");
@@ -1049,5 +1121,157 @@ describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
     expect(approved.unblockedDependents).toHaveLength(1);
     expect(approved.unblockedDependents[0]?.toAddress).toBe("deployer");
     expect(pinged).toEqual(["builder", "deployer"]);
+  });
+});
+
+describe("Grouped Agent Bus Field Review Fixes (Waves, Quorum & Silent Hops)", () => {
+  it("reads group max_hops (e.g. 20) in agent_post_message and never burns wake hops on silent replies", async () => {
+    const db = createMockBusDb();
+    const env = {} as never;
+    await createAgentGroup(db, {
+      id: "inkdrop-corp",
+      name: "InkDrop Corp",
+      goal: "Run executive research and voting waves.",
+      coordinatorAddress: "inkdrop-builder",
+      members: [
+        "inkdrop-hardware-eng",
+        "inkdrop-uiux-designer",
+        "inkdrop-gtm-sales",
+        "inkdrop-finance-legal",
+        "inkdrop-qa-ops",
+      ],
+      maxHops: 20,
+    });
+
+    const wave3 = await broadcastToAgentGroup(db, env, {
+      groupId: "inkdrop-corp",
+      fromAddress: "inkdrop-builder",
+      waveId: "wave-3-research",
+      title: "Wave 3 Research",
+      body: "Submit findings.",
+    });
+    expect(wave3.waveHopCount).toBe(1);
+    expect(wave3.maxHops).toBe(20);
+
+    // 5 silent replies must keep wake hop count at 1 and use group max_hops = 20 (NOT 10!)
+    const roles = [
+      "inkdrop-hardware-eng",
+      "inkdrop-uiux-designer",
+      "inkdrop-gtm-sales",
+      "inkdrop-finance-legal",
+      "inkdrop-qa-ops",
+    ];
+    for (const role of roles) {
+      const reply = await postAgentMessage(db, {
+        fromAddress: role,
+        toAddress: "inkdrop-builder",
+        threadId: "group-inkdrop-corp",
+        waveId: "wave-3-research",
+        body: `Findings from ${role}`,
+        createTask: false,
+        wake: false,
+      });
+      expect(reply.maxHops).toBe(20);
+      expect(reply.hopCount).toBe(1);
+      expect(reply.isWake).toBe(false);
+      expect(reply.hopLimitReached).toBe(false);
+      expect(reply.hopWarning).toBeNull();
+    }
+  });
+
+  it("sends exactly 1 consolidated coordinator wake email on wave quorum completion and exposes compact wave status", async () => {
+    const db = createMockBusDb();
+    const env = {
+      BUS_WAKE_WEBHOOK_URL: "https://script.google.com/macros/s/test/exec",
+    } as never;
+
+    const pinged: string[] = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const payload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as { to?: string };
+      if (payload.to) pinged.push(payload.to);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    await createAgentGroup(db, {
+      id: "vote-corp",
+      name: "Vote Corp",
+      goal: "Run executive vote.",
+      coordinatorAddress: "ceo",
+      members: ["eng", "qa", "finance"],
+      maxHops: 20,
+    });
+
+    const wave = await broadcastToAgentGroup(
+      db,
+      env,
+      {
+        groupId: "vote-corp",
+        fromAddress: "ceo",
+        waveId: "wave-4-vote",
+        title: "Executive Vote",
+        body: "Cast your vote.",
+        onWaveCompleteWake: true,
+        wake: false,
+      },
+      mockFetch,
+    );
+    expect(wave.waveId).toBe("wave-4-vote");
+    expect(wave.onWaveCompleteWake).toBe(true);
+    expect(pinged).toEqual([]);
+
+    const [t1, t2, t3] = wave.deliveries.map((d) => d.posted.taskId!);
+    const c1 = await completeAgentTask(db, { taskId: t1!, resultSummary: "YES" }, env, mockFetch);
+    expect(c1.waveCompleted).toBeNull();
+    expect(pinged).toEqual([]);
+
+    const midStatus = await getWaveStatus(db, "wave-4-vote");
+    expect(midStatus.isComplete).toBe(false);
+    expect(midStatus.doneRoles).toHaveLength(1);
+    expect(midStatus.pendingRoles).toHaveLength(2);
+
+    const c2 = await completeAgentTask(db, { taskId: t2!, resultSummary: "YES" }, env, mockFetch);
+    expect(c2.waveCompleted).toBeNull();
+    expect(pinged).toEqual([]);
+
+    // Final task flips to done -> fires EXACTLY ONE wake email to coordinator 'ceo'
+    const c3 = await completeAgentTask(db, { taskId: t3!, resultSummary: "YES" }, env, mockFetch);
+    expect(c3.waveCompleted?.notified).toBe(true);
+    expect(c3.waveCompleted?.coordinatorAddress).toBe("ceo");
+    expect(pinged).toEqual(["ceo"]);
+
+    const finalStatus = await getWaveStatus(db, "wave-4-vote");
+    expect(finalStatus.isComplete).toBe(true);
+    expect(finalStatus.doneRoles).toHaveLength(3);
+    expect(finalStatus.pendingRoles).toHaveLength(0);
+    expect(finalStatus.summaries).toHaveLength(3);
+    expect(finalStatus.coordinatorNotifiedAt).toBeTruthy();
+
+    // Scoped wave filter keeps only wave-4-vote messages while keeping pinned artifacts
+    await pinGroupArtifact(db, {
+      groupId: "vote-corp",
+      key: "charter",
+      kind: "doc",
+      title: "Charter",
+      uri: "https://example.com/charter",
+      pinnedBy: "ceo",
+    });
+    await broadcastToAgentGroup(
+      db,
+      env,
+      {
+        groupId: "vote-corp",
+        fromAddress: "ceo",
+        waveId: "wave-5-sprint",
+        body: "Start sprint 1",
+        wake: false,
+      },
+      mockFetch,
+    );
+    const filteredGroup = await getAgentGroup(db, "vote-corp", "wave-4-vote");
+    expect(filteredGroup?.tasks).toHaveLength(3);
+    expect(filteredGroup?.artifacts).toHaveLength(1);
   });
 });

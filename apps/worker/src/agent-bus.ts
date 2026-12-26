@@ -39,6 +39,7 @@ export interface AgentTaskRow {
   requires_review?: number;
   reviewed_by?: string | null;
   review_notes?: string | null;
+  wave_id?: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -51,6 +52,8 @@ export interface AgentMessageRow {
   to_address: string;
   body: string;
   hop_count: number;
+  wave_id?: string | null;
+  is_wake?: number;
   created_at: string;
 }
 
@@ -167,6 +170,8 @@ export interface PostMessageResult {
   maxHops: number;
   hopLimitReached: boolean;
   hopWarning?: string | null;
+  isWake: boolean;
+  waveId?: string | null;
   shouldWake: boolean;
   triggerTag: string;
   taskStatus: AgentTaskStatus | null;
@@ -203,6 +208,7 @@ export async function postAgentMessage(
     body: string;
     maxHops?: number;
     hopCountOverride?: number;
+    waveId?: string;
     dependsOn?: string;
     createTask?: boolean;
     requiresReview?: boolean;
@@ -228,24 +234,43 @@ export async function postAgentMessage(
 
   const threadId = input.threadId?.trim() || `thread-${crypto.randomUUID().slice(0, 8)}`;
   const isGroupThread = threadId.startsWith("group-");
+  const createTask = input.createTask ?? true;
+  const requestedWake = input.wake ?? createTask;
+  const isWake = requestedWake ? 1 : 0;
+  const waveId = input.waveId?.trim() || null;
+
+  let groupMaxHops: number | null = null;
+  if (isGroupThread) {
+    const groupRow = await db
+      .prepare("SELECT max_hops FROM agent_groups WHERE thread_id = ?")
+      .bind(threadId)
+      .first<{ max_hops: number }>();
+    if (typeof groupRow?.max_hops === "number" && Number.isFinite(groupRow.max_hops)) {
+      groupMaxHops = groupRow.max_hops;
+    }
+  }
+
   const maxHops = isGroupThread
-    ? clampGroupMaxHops(input.maxHops)
+    ? clampGroupMaxHops(input.maxHops ?? groupMaxHops ?? undefined)
     : clampMaxHops(input.maxHops, HARD_MAX_HOPS);
 
   let hopCount: number;
   if (typeof input.hopCountOverride === "number" && Number.isFinite(input.hopCountOverride)) {
-    hopCount = Math.max(1, Math.floor(input.hopCountOverride));
+    hopCount = Math.max(0, Math.floor(input.hopCountOverride));
   } else {
     const prev = await db
-      .prepare("SELECT MAX(hop_count) AS max_hop FROM agent_messages WHERE thread_id = ?")
+      .prepare(
+        "SELECT MAX(hop_count) AS max_hop FROM agent_messages WHERE thread_id = ? AND is_wake = 1",
+      )
       .bind(threadId)
       .first<{ max_hop: number | null }>();
-    hopCount = (prev?.max_hop ?? 0) + 1;
+    const prevWakeHop = prev?.max_hop ?? 0;
+    // Silent replies (wake: false) cannot trigger ping-pong loops, so they do not consume wake hops.
+    hopCount = requestedWake ? prevWakeHop + 1 : prevWakeHop;
   }
 
-  const hopLimitReached = hopCount > maxHops;
-  const hopWarning = computeHopWarning(hopCount, maxHops);
-  const createTask = input.createTask ?? true;
+  const hopLimitReached = requestedWake && hopCount > maxHops;
+  const hopWarning = requestedWake ? computeHopWarning(hopCount, maxHops) : null;
   const requiresReview = input.requiresReview ? 1 : 0;
   const taskId = createTask ? `task-${crypto.randomUUID().slice(0, 8)}` : null;
 
@@ -268,8 +293,8 @@ export async function postAgentMessage(
     await db
       .prepare(
         `INSERT INTO agent_tasks (
-           id, thread_id, from_address, to_address, title, payload, status, depends_on, hop_count, max_hops, requires_review
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           id, thread_id, from_address, to_address, title, payload, status, depends_on, hop_count, max_hops, requires_review, wave_id
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .bind(
         taskId,
@@ -283,20 +308,20 @@ export async function postAgentMessage(
         hopCount,
         maxHops,
         requiresReview,
+        waveId,
       )
       .run();
   }
 
   await db
     .prepare(
-      `INSERT INTO agent_messages (thread_id, task_id, from_address, to_address, body, hop_count)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO agent_messages (thread_id, task_id, from_address, to_address, body, hop_count, wave_id, is_wake)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     )
-    .bind(threadId, taskId, fromAddress, toAddress, body, hopCount)
+    .bind(threadId, taskId, fromAddress, toAddress, body, hopCount, waveId, isWake)
     .run();
 
   const triggerTag = buildTriggerTag(toAddress);
-  const requestedWake = input.wake ?? createTask;
   const shouldWake = requestedWake && !hopLimitReached && taskStatus !== "blocked";
 
   return {
@@ -308,6 +333,8 @@ export async function postAgentMessage(
     maxHops,
     hopLimitReached,
     hopWarning,
+    isWake: requestedWake,
+    waveId,
     shouldWake,
     triggerTag,
     taskStatus,
@@ -483,6 +510,8 @@ export async function unblockAndWakeDependents(
             maxHops: child.max_hops,
             hopLimitReached,
             hopWarning: computeHopWarning(child.hop_count, child.max_hops),
+            isWake: true,
+            waveId: child.wave_id ?? null,
             shouldWake: !hopLimitReached,
             triggerTag: buildTriggerTag(child.to_address),
             taskStatus: "pending",
@@ -504,6 +533,86 @@ export async function unblockAndWakeDependents(
   return unblocked;
 }
 
+export interface AgentGroupWaveRow {
+  wave_id: string;
+  group_id: string;
+  thread_id: string;
+  coordinator_address: string;
+  title: string | null;
+  on_wave_complete_wake: number;
+  coordinator_notified_at: string | null;
+  created_at: string;
+}
+
+export interface WaveCompleteNotification {
+  waveId: string;
+  coordinatorAddress: string;
+  notified: boolean;
+  wake: { sent: boolean; status?: number; reason?: string };
+}
+
+export async function maybeNotifyCoordinatorOnWaveComplete(
+  db: D1Database,
+  task: AgentTaskRow,
+  env?: Env,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
+): Promise<WaveCompleteNotification | null> {
+  const waveId = task.wave_id?.trim();
+  if (!waveId) return null;
+
+  const wave = await db
+    .prepare("SELECT * FROM agent_group_waves WHERE wave_id = ?")
+    .bind(waveId)
+    .first<AgentGroupWaveRow>();
+  if (!wave || wave.on_wave_complete_wake !== 1 || wave.coordinator_notified_at) {
+    return null;
+  }
+
+  const remainingRow = await db
+    .prepare("SELECT COUNT(*) AS remaining FROM agent_tasks WHERE wave_id = ? AND status != 'done'")
+    .bind(waveId)
+    .first<{ remaining: number }>();
+  if ((remainingRow?.remaining ?? 0) > 0) {
+    return null;
+  }
+
+  // Atomic quorum claim so concurrent final completions only notify coordinator once.
+  const claim = await db
+    .prepare(
+      "UPDATE agent_group_waves SET coordinator_notified_at = datetime('now') WHERE wave_id = ? AND coordinator_notified_at IS NULL",
+    )
+    .bind(waveId)
+    .run();
+  if ((claim.meta?.changes ?? 0) === 0) {
+    return null;
+  }
+
+  const summaryPosted: PostMessageResult = {
+    threadId: wave.thread_id,
+    taskId: null,
+    fromAddress: "agent-bus",
+    toAddress: wave.coordinator_address,
+    hopCount: task.hop_count,
+    maxHops: task.max_hops,
+    hopLimitReached: false,
+    isWake: true,
+    waveId,
+    shouldWake: true,
+    triggerTag: buildTriggerTag(wave.coordinator_address),
+    taskStatus: null,
+  };
+  const wake = env
+    ? await maybeSendBusWakePing(env, summaryPosted, fetchImpl)
+    : { sent: false, reason: "webhook_not_configured" };
+
+  return {
+    waveId,
+    coordinatorAddress: wave.coordinator_address,
+    notified: true,
+    wake,
+  };
+}
+
 export async function completeAgentTask(
   db: D1Database,
   input: {
@@ -517,6 +626,7 @@ export async function completeAgentTask(
   AgentTaskRow & {
     awaitingReview: boolean;
     unblockedDependents: UnblockedDependentResult[];
+    waveCompleted: WaveCompleteNotification | null;
   }
 > {
   const requestedStatus = input.status ?? "done";
@@ -565,10 +675,16 @@ export async function completeAgentTask(
       ? await unblockAndWakeDependents(db, row.id, env, fetchImpl)
       : [];
 
+  const waveCompleted =
+    effectiveStatus === "done"
+      ? await maybeNotifyCoordinatorOnWaveComplete(db, row, env, fetchImpl)
+      : null;
+
   return {
     ...row,
     awaitingReview,
     unblockedDependents,
+    waveCompleted,
   };
 }
 
@@ -577,6 +693,7 @@ export interface ReviewTaskResult {
   decision: "approve" | "request_changes";
   reviewedBy: string;
   unblockedDependents: UnblockedDependentResult[];
+  waveCompleted?: WaveCompleteNotification | null;
   wake?: { sent: boolean; status?: number; reason?: string };
 }
 
@@ -666,11 +783,13 @@ export async function reviewAgentTask(
     }
 
     const unblockedDependents = await unblockAndWakeDependents(db, task.id, env, fetchImpl);
+    const waveCompleted = await maybeNotifyCoordinatorOnWaveComplete(db, updated, env, fetchImpl);
     return {
       task: updated,
       decision: "approve",
       reviewedBy: reviewerAddress,
       unblockedDependents,
+      waveCompleted,
     };
   }
 
@@ -706,6 +825,8 @@ export async function reviewAgentTask(
             maxHops: updated.max_hops,
             hopLimitReached: updated.hop_count > updated.max_hops,
             hopWarning: computeHopWarning(updated.hop_count, updated.max_hops),
+            isWake: true,
+            waveId: updated.wave_id ?? null,
             shouldWake: updated.hop_count <= updated.max_hops,
             triggerTag: buildTriggerTag(updated.to_address),
             taskStatus: "pending",
@@ -726,25 +847,39 @@ export async function reviewAgentTask(
 export async function readAgentThread(
   db: D1Database,
   threadId: string,
-): Promise<{ threadId: string; tasks: AgentTaskRow[]; messages: AgentMessageRow[] }> {
+  waveId?: string,
+): Promise<{ threadId: string; waveId: string | null; tasks: AgentTaskRow[]; messages: AgentMessageRow[] }> {
   const trimmed = threadId.trim();
   if (!trimmed) {
     throw new AgentBusError("threadId is required.", 400);
   }
+  const cleanWave = waveId?.trim() || null;
 
-  const [tasksRes, messagesRes] = await Promise.all([
-    db
-      .prepare("SELECT * FROM agent_tasks WHERE thread_id = ? ORDER BY created_at ASC")
-      .bind(trimmed)
-      .all<AgentTaskRow>(),
-    db
-      .prepare("SELECT * FROM agent_messages WHERE thread_id = ? ORDER BY id ASC")
-      .bind(trimmed)
-      .all<AgentMessageRow>(),
-  ]);
+  const [tasksRes, messagesRes] = cleanWave
+    ? await Promise.all([
+        db
+          .prepare("SELECT * FROM agent_tasks WHERE thread_id = ? AND wave_id = ? ORDER BY created_at ASC")
+          .bind(trimmed, cleanWave)
+          .all<AgentTaskRow>(),
+        db
+          .prepare("SELECT * FROM agent_messages WHERE thread_id = ? AND wave_id = ? ORDER BY id ASC")
+          .bind(trimmed, cleanWave)
+          .all<AgentMessageRow>(),
+      ])
+    : await Promise.all([
+        db
+          .prepare("SELECT * FROM agent_tasks WHERE thread_id = ? ORDER BY created_at ASC")
+          .bind(trimmed)
+          .all<AgentTaskRow>(),
+        db
+          .prepare("SELECT * FROM agent_messages WHERE thread_id = ? ORDER BY id ASC")
+          .bind(trimmed)
+          .all<AgentMessageRow>(),
+      ]);
 
   return {
     threadId: trimmed,
+    waveId: cleanWave,
     tasks: tasksRes.results,
     messages: messagesRes.results,
   };
@@ -1187,6 +1322,7 @@ export async function pinGroupArtifact(
 export async function getAgentGroup(
   db: D1Database,
   groupId: string,
+  waveId?: string,
 ): Promise<AgentGroupDetails | null> {
   const id = normalizeGroupId(groupId);
   const group = await db
@@ -1203,7 +1339,7 @@ export async function getAgentGroup(
       .bind(group.id)
       .all<AgentGroupMemberRow>(),
     listGroupArtifacts(db, group.id),
-    readAgentThread(db, group.thread_id),
+    readAgentThread(db, group.thread_id, waveId),
   ]);
 
   const taskCounts = emptyTaskCounts();
@@ -1301,6 +1437,8 @@ export async function broadcastToAgentGroup(
     fromAddress: string;
     body: string;
     title?: string;
+    waveId?: string;
+    onWaveCompleteWake?: boolean;
     targetAddresses?: string[];
     createTasks?: boolean;
     requiresReview?: boolean;
@@ -1315,6 +1453,8 @@ export async function broadcastToAgentGroup(
 ): Promise<{
   groupId: string;
   threadId: string;
+  waveId: string;
+  onWaveCompleteWake: boolean;
   goal: string;
   waveHopCount: number;
   maxHops: number;
@@ -1354,17 +1494,42 @@ export async function broadcastToAgentGroup(
     throw new AgentBusError("No valid recipient members to broadcast to.", 400);
   }
 
-  // Wave-level hop counting: one broadcast wave consumes 1 hop regardless of fan-out count.
+  const createTasks = input.createTasks ?? true;
+  const requestedWake = input.wake ?? createTasks;
+  const waveId = input.waveId?.trim() || `wave-${crypto.randomUUID().slice(0, 8)}`;
+  const onWaveCompleteWake = createTasks && (input.onWaveCompleteWake ?? false);
+
+  // Wave-level hop counting: only wake broadcasts consume 1 hop regardless of fan-out count.
   const prev = await db
-    .prepare("SELECT MAX(hop_count) AS max_hop FROM agent_messages WHERE thread_id = ?")
+    .prepare(
+      "SELECT MAX(hop_count) AS max_hop FROM agent_messages WHERE thread_id = ? AND is_wake = 1",
+    )
     .bind(group.thread_id)
     .first<{ max_hop: number | null }>();
-  const waveHopCount = (prev?.max_hop ?? 0) + 1;
-  const hopLimitReached = waveHopCount > group.max_hops;
-  const hopWarning = computeHopWarning(waveHopCount, group.max_hops);
+  const prevWakeHop = prev?.max_hop ?? 0;
+  const waveHopCount = requestedWake ? prevWakeHop + 1 : prevWakeHop;
+  const hopLimitReached = requestedWake && waveHopCount > group.max_hops;
+  const hopWarning = requestedWake ? computeHopWarning(waveHopCount, group.max_hops) : null;
 
-  const createTasks = input.createTasks ?? true;
-  const groupContextBody = `[Group: ${group.name} (${group.id}) | Goal: ${group.goal}]
+  await db
+    .prepare(
+      `INSERT INTO agent_group_waves (wave_id, group_id, thread_id, coordinator_address, title, on_wave_complete_wake)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(wave_id) DO UPDATE SET
+         on_wave_complete_wake = excluded.on_wave_complete_wake,
+         title = COALESCE(excluded.title, agent_group_waves.title)`,
+    )
+    .bind(
+      waveId,
+      group.id,
+      group.thread_id,
+      group.coordinator_address,
+      input.title?.trim() || null,
+      onWaveCompleteWake ? 1 : 0,
+    )
+    .run();
+
+  const groupContextBody = `[Group: ${group.name} (${group.id}) | Wave: ${waveId} | Goal: ${group.goal}]
 
 ${input.body.trim()}`;
   const deliveries: GroupBroadcastDelivery[] = [];
@@ -1378,6 +1543,7 @@ ${input.body.trim()}`;
       body: groupContextBody,
       maxHops: group.max_hops,
       hopCountOverride: waveHopCount,
+      waveId,
       dependsOn: input.dependsOn,
       createTask: createTasks,
       requiresReview: input.requiresReview,
@@ -1399,11 +1565,93 @@ ${input.body.trim()}`;
   return {
     groupId: group.id,
     threadId: group.thread_id,
+    waveId,
+    onWaveCompleteWake,
     goal: group.goal,
     waveHopCount,
     maxHops: group.max_hops,
     hopLimitReached,
     hopWarning,
     deliveries,
+  };
+}
+
+export interface WaveTaskSummary {
+  taskId: string;
+  toAddress: string;
+  status: AgentTaskStatus;
+  title: string;
+  resultSummary: string | null;
+}
+
+export interface WaveStatusReport {
+  waveId: string;
+  groupId: string | null;
+  threadId: string | null;
+  coordinatorAddress: string | null;
+  title: string | null;
+  onWaveCompleteWake: boolean;
+  coordinatorNotifiedAt: string | null;
+  isComplete: boolean;
+  totalTasks: number;
+  pendingRoles: string[];
+  inProgressRoles: string[];
+  blockedRoles: string[];
+  pendingReviewRoles: string[];
+  doneRoles: string[];
+  needsHumanRoles: string[];
+  summaries: WaveTaskSummary[];
+}
+
+export async function getWaveStatus(
+  db: D1Database,
+  waveId: string,
+): Promise<WaveStatusReport> {
+  const cleanWave = waveId.trim();
+  if (!cleanWave) {
+    throw new AgentBusError("waveId is required.", 400);
+  }
+
+  const [wave, tasksRes] = await Promise.all([
+    db
+      .prepare("SELECT * FROM agent_group_waves WHERE wave_id = ?")
+      .bind(cleanWave)
+      .first<AgentGroupWaveRow>(),
+    db
+      .prepare("SELECT * FROM agent_tasks WHERE wave_id = ? ORDER BY created_at ASC")
+      .bind(cleanWave)
+      .all<AgentTaskRow>(),
+  ]);
+
+  const tasks = tasksRes.results;
+  const byStatus = (status: AgentTaskStatus) =>
+    tasks.filter((t) => t.status === status).map((t) => t.to_address);
+
+  const doneRoles = byStatus("done");
+  const isComplete = tasks.length > 0 && doneRoles.length === tasks.length;
+
+  return {
+    waveId: cleanWave,
+    groupId: wave?.group_id ?? null,
+    threadId: wave?.thread_id ?? tasks[0]?.thread_id ?? null,
+    coordinatorAddress: wave?.coordinator_address ?? null,
+    title: wave?.title ?? null,
+    onWaveCompleteWake: wave?.on_wave_complete_wake === 1,
+    coordinatorNotifiedAt: wave?.coordinator_notified_at ?? null,
+    isComplete,
+    totalTasks: tasks.length,
+    pendingRoles: byStatus("pending"),
+    inProgressRoles: byStatus("in_progress"),
+    blockedRoles: byStatus("blocked"),
+    pendingReviewRoles: byStatus("pending_review"),
+    doneRoles,
+    needsHumanRoles: byStatus("needs_human"),
+    summaries: tasks.map((t) => ({
+      taskId: t.id,
+      toAddress: t.to_address,
+      status: t.status,
+      title: t.title,
+      resultSummary: t.result_summary,
+    })),
   };
 }
