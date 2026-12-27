@@ -365,7 +365,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   // --- Agent Bus (D1 Mailbox + Directory) & Read-Only Workers AI Scout ---
 
-  const sopTemplateSchema = z.enum(["pr-audit", "executive-vote", "research-synthesis"]);
+  const sopTemplateSchema = z.enum(["pr-audit", "executive-vote", "research-synthesis", "frame-proposal"]);
   const taskContractSchema = z.object({
     objective: z.string().min(1).optional(),
     outputSchema: z.record(z.string(), z.unknown()).optional(),
@@ -410,7 +410,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_post_message",
-    "Post a message (and optional pending/blocked task) to another agent address in D1 with hop-limit guardrails (1:1 default 3 / max 5; group threads default 10 / max 25, with 80% soft warning). Wake ping defaults to createTask (set wake=false to stay silent or wake=true to force a wake ping on informational replies).",
+    "Post a message (and optional pending/blocked task) to another agent address in D1 with hop-limit guardrails (1:1 default 6 / max 12, plus 1 reserved terminal wrap-up slot for main-update; group threads default 25 / max 100, with 80% soft warning). Wake ping defaults to createTask (set wake=false to stay silent or wake=true to force a wake ping on informational replies).",
     {
       fromAddress: z.string().min(2).max(40),
       toAddress: z.string().min(2).max(40),
@@ -641,6 +641,8 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       decision: z.enum(["approve", "request_changes"]).optional(),
       verdict: z.enum(["approve", "request_changes", "block", "abstain"]).optional(),
       notes: z.string().min(1),
+      riskNote: z.string().min(1).optional(),
+      discoveryTag: z.enum(["none", "in_scope_p2", "needs_john_review"]).optional(),
       wake: z.boolean().optional(),
       notifyAddresses: z.array(z.string().min(2).max(40)).optional(),
     },

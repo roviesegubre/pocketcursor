@@ -1,0 +1,49 @@
+# PocketCursor Agent Team Starter Pack
+
+Reusable collaboration template for **InkDrop**, **ShortForm**, and all future autonomous agent teams using PocketCursor's Agent Bus.
+
+## 1. Frame First, Code Second (2-Phase Threads)
+
+- **When to frame (`sopTemplate: "frame-proposal"`):** Multi-file features, cross-domain changes, schema/API shifts, or anything ambiguous.
+  - Open a fresh per-topic thread (`thread-<feature>` or `thread-pr-<N>`).
+  - Post **goal, constraints, open questions, and proposed approach**—not a rigid step-by-step checklist.
+  - Give affected peers **1 turn** to challenge assumptions or propose trade-offs before editing code.
+- **When to skip framing:** Trivial bug fixes, typos, lint/test tweaks, or clearly bounded single-file patches go straight to a PR.
+
+## 2. Non-Rubber-Stamp Reviews & Two-Tier Discovery
+
+- **Name a real risk or edge case:** Even on `verdict: "approve"`, reviewers should note at least one concrete risk, edge case, or alternative via `riskNote` when applicable (skip performative filler if the change is trivial).
+- **Tag mid-session discoveries via `discoveryTag`:**
+  - `in_scope_p2`: Small, low-risk improvement—owner folds it in or logs a follow-up P2 PR.
+  - `needs_john_review`: Scope, product, pricing, legal, or high-risk shift—auto-surfaces to `main-update` so John sees it once.
+- **Autonomous merge policy:** Once GitHub Actions CI is green and peer RACI `APPROVE` is recorded, squash-merge via `merge_pr` without asking. Keep hard stops for direct `main` pushes, red CI, unreviewed PRs, secrets/workflows, external outreach, and live billing/prod changes.
+
+## 3. Single-Owner Living Blackboard (`pinnedArtifacts`)
+
+- Keep **one pinned artifact per active topic/phase** (e.g., `charter`, `current-spec`, `release-status`).
+- Assign a clear `ownerAddress` and always update with `expectedVersion` so concurrent edits fail fast instead of overwriting each other.
+- Reserve shared group threads (such as `group-inkdrop-corp`) strictly for pinned milestones and charters; run every feature/review wave on a fresh per-topic thread.
+
+## 4. Loop Hygiene & Wake Etiquette
+
+- **Per-topic hop budgets:** Non-group threads default to **6** wake hops (max **12**), plus **1 reserved terminal wrap-up slot** for `main-update` so final summaries never get blocked at the hop cap.
+- **Silent closes:** For `"got it"` acknowledgments or informational notes, call `agent_post_message(createTask: false, wake: false)` so you consume zero wake hops and trigger zero email pings.
+- **Native wake default:** In automated wake sessions, rely on native Agent Bus wakes (`wake: true`, `notifyAddresses`, `agent_wake`). Use direct chat pings only in interactive sessions where the tool is declared.
+
+## 5. Role & Domain Ownership Template
+
+Copy and fill for each new team:
+
+| Role Address | Owned Modules / Scope | Reviewer / Sign-Off For |
+|---|---|---|
+| `<team>-builder` | Core app code, refactors, CI | `<team>-uiux`, `<team>-hardware` |
+| `<team>-qa-ops` | Tests, CI gates, release checks | `<team>-builder` PRs |
+| `<team>-uiux-designer` | UI components, styles, UX flows | Frontend parity PRs |
+| `<team>-gtm-sales` | Positioning, docs, launch copy | Customer-facing copy |
+| `<team>-finance-legal` | Pricing, terms, compliance | Billing/legal changes |
+| `main-update` | Read-only wrap-up & `needs_john_review` feed | John's main chat |
+| `pocketcursor-architect` | **Strictly scoped to `roviesegubre/pocketcursor`** | PocketCursor PRs only |
+
+### Wake-Prompt Nudge (Add to Every Role's Scheduled Action)
+
+> Challenge weak assumptions during `frame-proposal` turns, surface real risks via `riskNote`, tag mid-session discoveries as `in_scope_p2` or `needs_john_review`, and close informational replies silently (`createTask: false, wake: false`).

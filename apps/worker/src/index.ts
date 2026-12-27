@@ -25,6 +25,7 @@ import {
   type AgentGroupStatus,
   type GroupArtifactKind,
   type GroupMemberRole,
+  type ReviewDiscoveryTag,
   type ReviewVerdict,
   type SopTemplateName,
   type TaskContract,
@@ -404,6 +405,8 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           decision?: "approve" | "request_changes";
           verdict?: ReviewVerdict;
           notes?: string;
+          riskNote?: string;
+          discoveryTag?: ReviewDiscoveryTag;
           wake?: boolean;
           notifyAddresses?: string[];
         };
@@ -415,6 +418,8 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
             decision: body.decision,
             verdict: body.verdict,
             notes: body.notes ?? "",
+            riskNote: body.riskNote,
+            discoveryTag: body.discoveryTag,
             wake: body.wake,
             notifyAddresses: body.notifyAddresses,
           },

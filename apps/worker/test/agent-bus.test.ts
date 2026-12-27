@@ -679,10 +679,10 @@ describe("Agent Bus address & hop guardrails", () => {
     expect(() => normalizeAddress("x")).toThrow(AgentBusError);
   });
 
-  it("clamps maxHops to [1, 5] with default 3", () => {
-    expect(clampMaxHops(undefined)).toBe(3);
+  it("clamps maxHops to [1, 12] with default 6", () => {
+    expect(clampMaxHops(undefined)).toBe(6);
     expect(clampMaxHops(0)).toBe(1);
-    expect(clampMaxHops(99)).toBe(5);
+    expect(clampMaxHops(99)).toBe(12);
   });
 
   it("registers and lists agent roles in D1", async () => {
@@ -2150,5 +2150,118 @@ describe("hybrid doorbell dynamic conversation_id", () => {
     const read = await readAgentThread(db, tid, undefined, { maxChars: 9000 });
     expect(read.truncated).toBe(true);
     expect(read.messages.some((m) => m.body.includes("...[truncated]"))).toBe(true);
+  });
+
+  it("grants main-update 1 reserved terminal wrap-up hop past maxHops, then stops", async () => {
+    const db = createMockBusDb();
+    await postAgentMessage(db, {
+      fromAddress: "inkdrop-builder",
+      toAddress: "inkdrop-qa-ops",
+      threadId: "thread-admin-dashboard",
+      body: "Hop 1",
+      maxHops: 2,
+    });
+    await postAgentMessage(db, {
+      fromAddress: "inkdrop-qa-ops",
+      toAddress: "inkdrop-builder",
+      threadId: "thread-admin-dashboard",
+      body: "Hop 2",
+      maxHops: 2,
+    });
+
+    const wrapup = await postAgentMessage(db, {
+      fromAddress: "inkdrop-builder",
+      toAddress: "main-update",
+      threadId: "thread-admin-dashboard",
+      body: "Final summary for John",
+      maxHops: 2,
+      createTask: false,
+      wake: true,
+    });
+    expect(wrapup.hopCount).toBe(3);
+    expect(wrapup.wrapupExempt).toBe(true);
+    expect(wrapup.hopLimitReached).toBe(false);
+    expect(wrapup.shouldWake).toBe(true);
+
+    const secondWrapup = await postAgentMessage(db, {
+      fromAddress: "inkdrop-builder",
+      toAddress: "main-update",
+      threadId: "thread-admin-dashboard",
+      body: "Duplicate wrap-up should stop",
+      maxHops: 2,
+      createTask: false,
+      wake: true,
+    });
+    expect(secondWrapup.hopCount).toBe(4);
+    expect(secondWrapup.wrapupExempt).toBeUndefined();
+    expect(secondWrapup.hopLimitReached).toBe(true);
+    expect(secondWrapup.shouldWake).toBe(false);
+  });
+
+  it("supports frame-proposal sopTemplate and structured review riskNote/discoveryTag", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder",
+      wakeMode: "email",
+    });
+    await registerAgent(db, {
+      address: "inkdrop-qa-ops",
+      description: "QA",
+      wakeMode: "email",
+    });
+    await registerAgent(db, {
+      address: "main-update",
+      description: "Summary feed",
+      wakeMode: "email",
+    });
+
+    const posted = await postAgentMessage(db, {
+      fromAddress: "inkdrop-qa-ops",
+      toAddress: "inkdrop-builder",
+      threadId: "thread-frame-test",
+      body: "Frame billing refactor before coding",
+      sopTemplate: "frame-proposal",
+      requiresReview: true,
+    });
+    expect(posted.contract?.sopTemplate).toBe("frame-proposal");
+    expect(posted.taskId).toBeTruthy();
+
+    await claimAgentTask(db, { taskId: posted.taskId!, claimedBy: "inkdrop-builder" });
+    await completeAgentTask(db, {
+      taskId: posted.taskId!,
+      resultSummary: "Framed approach ready",
+    });
+
+    const wokeTargets: string[] = [];
+    const mockFetch: typeof fetch = async (_url, init) => {
+      const raw = typeof init?.body === "string" ? init.body : "{}";
+      const payload = JSON.parse(raw) as { to?: string };
+      if (payload.to) wokeTargets.push(payload.to);
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const fakeEnv = {
+      BUS_WAKE_WEBHOOK_URL: "https://example.test/wake",
+      BUS_WAKE_SECRET: "secret",
+    } as unknown as Env;
+
+    const reviewed = await reviewAgentTask(
+      db,
+      {
+        taskId: posted.taskId!,
+        reviewerAddress: "inkdrop-qa-ops",
+        verdict: "approve",
+        notes: "Solid framing; proceed to PR.",
+        riskNote: "Needs pricing tier check before shipping",
+        discoveryTag: "needs_john_review",
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(reviewed.riskNote).toBe("Needs pricing tier check before shipping");
+    expect(reviewed.discoveryTag).toBe("needs_john_review");
+    expect(reviewed.task.review_notes).toContain("[discovery: needs_john_review]");
+    expect(reviewed.task.review_notes).toContain("Risk: Needs pricing tier check before shipping");
+    expect(wokeTargets).toContain("main-update");
   });
 });
