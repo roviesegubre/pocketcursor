@@ -9,14 +9,20 @@ export type AgentTaskStatus =
   | "done"
   | "needs_human";
 
-export const DEFAULT_MAX_HOPS = 3;
-export const HARD_MAX_HOPS = 5;
+export const DEFAULT_MAX_HOPS = 6;
+export const HARD_MAX_HOPS = 12;
 export const HOP_WARNING_RATIO = 0.8;
 export const DEFAULT_WAKE_COOLDOWN_SEC = 900;
 export const DEFAULT_LEASE_TTL_SEC = 1800;
+export const WRAPUP_EXEMPT_ADDRESSES = new Set(["main-update"]);
 
 export type ReviewVerdict = "approve" | "request_changes" | "block" | "abstain";
-export type SopTemplateName = "pr-audit" | "executive-vote" | "research-synthesis";
+export type ReviewDiscoveryTag = "none" | "in_scope_p2" | "needs_john_review";
+export type SopTemplateName =
+  | "pr-audit"
+  | "executive-vote"
+  | "research-synthesis"
+  | "frame-proposal";
 
 export interface TaskContract {
   objective?: string;
@@ -71,6 +77,25 @@ export const SOP_TEMPLATES: Record<SopTemplateName, TaskContract> = {
     definitionOfDone: [
       "All recommendations include priority, effort, and top risk.",
       "Sources verified and included.",
+    ],
+  },
+  "frame-proposal": {
+    sopTemplate: "frame-proposal",
+    objective:
+      "Frame goal, constraints, and open questions before writing code; invite affected peers for 1 turn of challenge/trade-offs.",
+    outputSchema: {
+      goal: "string",
+      constraints: "string[]",
+      openQuestions: "string[]",
+      proposedApproach: "string",
+      alternativesConsidered: "string[]",
+    },
+    boundaries: [
+      "Framing phase only; do not edit code or open a PR until peer challenge completes (skip framing for trivial fixes).",
+    ],
+    definitionOfDone: [
+      "Goal, constraints, and open questions clearly stated.",
+      "Affected peers invited for 1 turn of pushback before implementation.",
     ],
   },
 };
@@ -389,6 +414,7 @@ export interface PostMessageResult {
   hopCount: number;
   maxHops: number;
   hopLimitReached: boolean;
+  wrapupExempt?: boolean;
   hopWarning?: string | null;
   isWake: boolean;
   waveId?: string | null;
@@ -526,7 +552,11 @@ export async function postAgentMessage(
     hopCount = requestedWake ? prevWakeHop + 1 : prevWakeHop;
   }
 
-  const hopLimitReached = requestedWake && hopCount > maxHops;
+  const wrapupExempt =
+    requestedWake &&
+    hopCount === maxHops + 1 &&
+    WRAPUP_EXEMPT_ADDRESSES.has(toAddress);
+  const hopLimitReached = requestedWake && hopCount > maxHops && !wrapupExempt;
   const hopWarning = requestedWake ? computeHopWarning(hopCount, maxHops) : null;
   const requiresReview = input.requiresReview ? 1 : 0;
   const taskId = createTask ? `task-${crypto.randomUUID().slice(0, 8)}` : null;
@@ -647,6 +677,7 @@ export async function postAgentMessage(
     hopCount,
     maxHops,
     hopLimitReached,
+    ...(wrapupExempt ? { wrapupExempt: true } : {}),
     hopWarning,
     isWake: requestedWake,
     waveId,
@@ -1274,12 +1305,29 @@ export interface ReviewTaskResult {
   decision: "approve" | "request_changes";
   verdict: ReviewVerdict;
   reviewedBy: string;
+  riskNote?: string;
+  discoveryTag?: ReviewDiscoveryTag;
   unblockedDependents: UnblockedDependentResult[];
   waveCompleted?: WaveCompleteNotification | null;
   wake?: WakePingResult;
   notified?: NotificationWakeResult[];
   targetConversationId?: string | null;
   directWakeHint?: string | null;
+}
+
+function formatReviewNotes(
+  baseNotes: string,
+  riskNote?: string,
+  discoveryTag?: ReviewDiscoveryTag,
+): string {
+  const parts = [baseNotes];
+  if (discoveryTag && discoveryTag !== "none") {
+    parts.push(`[discovery: ${discoveryTag}]`);
+  }
+  if (riskNote) {
+    parts.push(`Risk: ${riskNote}`);
+  }
+  return parts.join(" | ");
 }
 
 export async function reviewAgentTask(
@@ -1290,6 +1338,8 @@ export async function reviewAgentTask(
     decision?: "approve" | "request_changes";
     verdict?: ReviewVerdict;
     notes: string;
+    riskNote?: string;
+    discoveryTag?: ReviewDiscoveryTag;
     wake?: boolean;
     notifyAddresses?: string[];
   },
@@ -1298,9 +1348,20 @@ export async function reviewAgentTask(
 ): Promise<ReviewTaskResult> {
   const taskId = input.taskId.trim();
   const reviewerAddress = normalizeAddress(input.reviewerAddress);
-  const notes = input.notes.trim();
-  if (!notes) {
+  const baseNotes = input.notes.trim();
+  if (!baseNotes) {
     throw new AgentBusError("Review notes are required.", 400);
+  }
+  const riskNote = input.riskNote?.trim() || undefined;
+  const discoveryTag = input.discoveryTag;
+  const notes = formatReviewNotes(baseNotes, riskNote, discoveryTag);
+  const effectiveNotifyAddresses = [...(input.notifyAddresses ?? [])];
+  if (
+    discoveryTag === "needs_john_review" &&
+    reviewerAddress !== "main-update" &&
+    !effectiveNotifyAddresses.some((a) => normalizeAddress(a) === "main-update")
+  ) {
+    effectiveNotifyAddresses.push("main-update");
   }
 
   const task = await db
@@ -1387,8 +1448,8 @@ export async function reviewAgentTask(
     const unblockedDependents = await unblockAndWakeDependents(db, task.id, env, fetchImpl);
     const waveCompleted = await maybeNotifyCoordinatorOnWaveComplete(db, updated, env, fetchImpl);
     const notified: NotificationWakeResult[] = [];
-    if ((input.wake ?? true) && env && (input.notifyAddresses?.length ?? 0) > 0) {
-      const targets = input.notifyAddresses!
+    if ((input.wake ?? true) && env && effectiveNotifyAddresses.length > 0) {
+      const targets = effectiveNotifyAddresses
         .map((a) => normalizeAddress(a))
         .filter((a) => a !== reviewerAddress && a !== "human");
       if (targets.length > 0) {
@@ -1412,6 +1473,8 @@ export async function reviewAgentTask(
       decision,
       verdict,
       reviewedBy: reviewerAddress,
+      ...(riskNote ? { riskNote } : {}),
+      ...(discoveryTag ? { discoveryTag } : {}),
       unblockedDependents,
       waveCompleted,
       ...(notified.length > 0 ? { notified } : {}),
@@ -1458,7 +1521,7 @@ export async function reviewAgentTask(
           blockTargets.add(updated.from_address);
         }
       }
-      for (const a of input.notifyAddresses ?? []) {
+      for (const a of effectiveNotifyAddresses) {
         const clean = normalizeAddress(a);
         if (clean !== reviewerAddress && clean !== "human") blockTargets.add(clean);
       }
@@ -1493,6 +1556,8 @@ export async function reviewAgentTask(
       decision,
       verdict,
       reviewedBy: reviewerAddress,
+      ...(riskNote ? { riskNote } : {}),
+      ...(discoveryTag ? { discoveryTag } : {}),
       unblockedDependents: [],
       ...(notified.length > 0 ? { notified } : {}),
       ...(approveHint.targetConversationId ? approveHint : {}),
@@ -1553,8 +1618,8 @@ export async function reviewAgentTask(
       : { sent: false, reason: shouldWakeAssignee ? "webhook_not_configured" : "wake_disabled" };
 
   const notified: NotificationWakeResult[] = [];
-  if ((input.wake ?? true) && env && (input.notifyAddresses?.length ?? 0) > 0) {
-    const extraTargets = input.notifyAddresses!
+  if ((input.wake ?? true) && env && effectiveNotifyAddresses.length > 0) {
+    const extraTargets = effectiveNotifyAddresses
       .map((a) => normalizeAddress(a))
       .filter((a) => a !== reviewerAddress && a !== updated.to_address && a !== "human");
     if (extraTargets.length > 0) {
@@ -1581,6 +1646,8 @@ export async function reviewAgentTask(
     decision,
     verdict,
     reviewedBy: reviewerAddress,
+    ...(riskNote ? { riskNote } : {}),
+    ...(discoveryTag ? { discoveryTag } : {}),
     unblockedDependents: [],
     wake,
     ...(notified.length > 0 ? { notified } : {}),
