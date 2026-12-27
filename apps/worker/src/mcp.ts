@@ -314,6 +314,55 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
     },
   );
 
+  server.tool(
+    "get_pr_diff",
+    "Get the line-level file diff for a Pull Request (read-only, optional path filter and maxChars cap) without cloning the repo.",
+    {
+      owner: z.string().min(1),
+      repo: z.string().min(1),
+      prNumber: z.number().int().positive(),
+      path: z.string().min(1).optional(),
+      maxChars: z.number().int().min(4000).max(200000).optional(),
+    },
+    async ({ owner, repo, prNumber, path, maxChars }) => {
+      const minted = await mintReadOnlyRepoToken(env, owner, repo);
+      const client = new RestGitHubClient(minted.token);
+      const diff = await client.getPullRequestDiff(owner, repo, prNumber, { path, maxChars });
+      return toPlainTextResult(diff);
+    },
+  );
+
+  server.tool(
+    "merge_pr",
+    "Merge an open, non-draft Pull Request in Full Agentic Mode once GitHub Actions check runs pass, optionally deleting the head branch.",
+    {
+      owner: z.string().min(1),
+      repo: z.string().min(1),
+      prNumber: z.number().int().positive(),
+      mergeMethod: z.enum(["squash", "merge", "rebase"]).default("squash"),
+      deleteBranch: z.boolean().default(true),
+      commitTitle: z.string().min(1).optional(),
+      requirePassingChecks: z.boolean().default(true),
+    },
+    async ({ owner, repo, prNumber, mergeMethod, deleteBranch, commitTitle, requirePassingChecks }) => {
+      const mode = await getAgentMode(env.OAUTH_KV);
+      if (mode !== "full") {
+        throw new Error(
+          "Merging PRs via PocketCursor requires Full Agentic Mode. Toggle mode to 'full' first.",
+        );
+      }
+      const minted = await mintGuardedWriteToken(env, owner, repo);
+      const client = new RestGitHubClient(minted.token);
+      const result = await client.mergePullRequest(owner, repo, prNumber, {
+        mergeMethod,
+        deleteBranch,
+        commitTitle,
+        requirePassingChecks,
+      });
+      return toPlainTextResult(JSON.stringify(result, null, 2));
+    },
+  );
+
   // --- Agent Bus (D1 Mailbox + Directory) & Read-Only Workers AI Scout ---
 
   const sopTemplateSchema = z.enum(["pr-audit", "executive-vote", "research-synthesis"]);
@@ -333,14 +382,16 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       description: z.string().min(1),
       wakeMode: z.enum(["manual", "email", "poll"]).default("manual"),
       conversationId: z.string().nullable().optional(),
+      wakeCooldownSec: z.number().int().min(0).max(3600).optional(),
     },
-    async ({ address, description, wakeMode, conversationId }) => {
+    async ({ address, description, wakeMode, conversationId, wakeCooldownSec }) => {
       const db = requireBusDb(env);
       const entry = await registerAgent(db, {
         address,
         description,
         wakeMode,
         ...(conversationId !== undefined ? { conversationId } : {}),
+        ...(wakeCooldownSec !== undefined ? { wakeCooldownSec } : {}),
       });
       return toPlainTextResult(JSON.stringify(entry, null, 2));
     },
@@ -366,7 +417,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       body: z.string().min(1),
       threadId: z.string().optional(),
       title: z.string().optional(),
-      maxHops: z.number().int().min(1).max(25).optional(),
+      maxHops: z.number().int().min(1).max(100).optional(),
       waveId: z.string().min(1).optional(),
       dependsOn: z.string().optional(),
       dependsOnIds: z.array(z.string().min(1)).optional(),
@@ -435,10 +486,11 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       compact: z.boolean().optional(),
       limit: z.number().int().min(1).max(200).optional(),
       cursor: z.number().int().min(0).optional(),
+      maxChars: z.number().int().min(8000).max(220000).optional(),
     },
-    async ({ threadId, waveId, compact, limit, cursor }) => {
+    async ({ threadId, waveId, compact, limit, cursor, maxChars }) => {
       const db = requireBusDb(env);
-      const thread = await readAgentThread(db, threadId, waveId, { compact, limit, cursor });
+      const thread = await readAgentThread(db, threadId, waveId, { compact, limit, cursor, maxChars });
       return toPlainTextResult(JSON.stringify(thread, null, 2));
     },
   );
@@ -462,7 +514,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
           ]),
         )
         .min(1),
-      maxHops: z.number().int().min(1).max(25).optional(),
+      maxHops: z.number().int().min(1).max(100).optional(),
     },
     async (args) => {
       const db = requireBusDb(env);
@@ -508,7 +560,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       groupId: z.string().min(2).max(48),
       goal: z.string().min(1).optional(),
       status: z.enum(["active", "paused", "completed", "archived"]).optional(),
-      maxHops: z.number().int().min(1).max(25).optional(),
+      maxHops: z.number().int().min(1).max(100).optional(),
       addMembers: z
         .array(
           z.union([

@@ -31,7 +31,7 @@ import {
   type WakeMode,
 } from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode, type AgentMode } from "./agent-mode";
-import { createDefaultHandler } from "./auth";
+import { authenticateBrowserSession, createDefaultHandler } from "./auth";
 import type { AuthProps, Env } from "./env";
 import {
   GcpGuardError,
@@ -144,12 +144,14 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           description?: string;
           wakeMode?: WakeMode;
           conversationId?: string | null;
+          wakeCooldownSec?: number;
         };
         const entry = await registerAgent(db, {
           address: body.address ?? "",
           description: body.description ?? "",
           wakeMode: body.wakeMode,
           ...(body.conversationId !== undefined ? { conversationId: body.conversationId } : {}),
+          ...(body.wakeCooldownSec !== undefined ? { wakeCooldownSec: body.wakeCooldownSec } : {}),
         });
         return Response.json(entry);
       } catch (err) {
@@ -659,6 +661,23 @@ export default {
         );
       }
       return withMcpCors(Response.json(buildRoleA2aAgentCard(url.origin, entry)));
+    }
+
+    // Browser PWA auth endpoints (/auth/login, /auth/me, /auth/logout).
+    if (url.pathname.startsWith("/auth/") && DEFAULT_HANDLER.fetch) {
+      return DEFAULT_HANDLER.fetch(request as Request<unknown, IncomingRequestCfProperties>, env, ctx);
+    }
+
+    // Allow authenticated PWA browser sessions (signed HttpOnly cookie) to access /api/* directly
+    // without requiring an MCP OAuth Bearer token.
+    if (url.pathname.startsWith("/api/") && !request.headers.get("Authorization")) {
+      const browserProps = await authenticateBrowserSession(request, env);
+      if (browserProps) {
+        const authedCtx = Object.assign(Object.create(Object.getPrototypeOf(ctx)), ctx, {
+          props: browserProps,
+        }) as ExecutionContext & { props: AuthProps };
+        return REST_API_HANDLER.fetch(request as Request<unknown, IncomingRequestCfProperties>, env, authedCtx);
+      }
     }
 
     const provider = new OAuthProvider({

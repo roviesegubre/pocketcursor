@@ -307,6 +307,7 @@ export async function registerAgent(
     description: string;
     wakeMode?: WakeMode;
     conversationId?: string | null;
+    wakeCooldownSec?: number;
   },
 ): Promise<AgentDirectoryEntry> {
   const address = normalizeAddress(input.address);
@@ -318,19 +319,33 @@ export async function registerAgent(
   const triggerTag = buildTriggerTag(address);
   const hasConversationId = input.conversationId !== undefined;
   const conversationId = normalizeConversationId(input.conversationId) ?? null;
+  const hasCooldown = input.wakeCooldownSec !== undefined;
+  const wakeCooldownSec = hasCooldown
+    ? Math.max(0, Math.min(3600, Math.floor(input.wakeCooldownSec!)))
+    : DEFAULT_WAKE_COOLDOWN_SEC;
 
   await db
     .prepare(
-      `INSERT INTO agent_directory (address, description, wake_mode, trigger_tag, conversation_id, updated_at)
-       VALUES (?, ?, ?, ?, ?, datetime('now'))
+      `INSERT INTO agent_directory (address, description, wake_mode, trigger_tag, conversation_id, wake_cooldown_sec, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, datetime('now'))
        ON CONFLICT(address) DO UPDATE SET
          description = excluded.description,
          wake_mode = excluded.wake_mode,
          trigger_tag = excluded.trigger_tag,
          conversation_id = CASE WHEN ? = 1 THEN excluded.conversation_id ELSE agent_directory.conversation_id END,
+         wake_cooldown_sec = CASE WHEN ? = 1 THEN excluded.wake_cooldown_sec ELSE agent_directory.wake_cooldown_sec END,
          updated_at = datetime('now')`,
     )
-    .bind(address, description, wakeMode, triggerTag, conversationId, hasConversationId ? 1 : 0)
+    .bind(
+      address,
+      description,
+      wakeMode,
+      triggerTag,
+      conversationId,
+      wakeCooldownSec,
+      hasConversationId ? 1 : 0,
+      hasCooldown ? 1 : 0,
+    )
     .run();
 
   const row = await db
@@ -409,7 +424,7 @@ export async function buildDirectWakeHint(
     const taskPart = taskId ? ` taskId:${taskId}` : "";
     return {
       targetConversationId: convId,
-      directWakeHint: `Use direct cross-conversation messaging (send_message) with conversation_id "${convId}" and minimal payload: [PC-BUS DIRECT] to:${toAddress} threadId:${threadId}${taskPart} — fall back to Gmail PC-BUS ${toAddress} only if busy/unreachable.`,
+      directWakeHint: `If your runtime declares send_message (interactive sessions), you may direct-ping conversation_id "${convId}" with minimal payload: [PC-BUS DIRECT] to:${toAddress} threadId:${threadId}${taskPart}. Otherwise (standard in automated wake sessions), rely on native Agent Bus wake (wake: true / notifyAddresses / agent_wake).`,
     };
   } catch {
     return { targetConversationId: null, directWakeHint: null };
@@ -1577,18 +1592,51 @@ export interface ReadThreadOptions {
   compact?: boolean;
   limit?: number;
   cursor?: number;
+  maxChars?: number;
 }
 
 export interface ReadThreadResult {
   threadId: string;
   waveId: string | null;
   compact?: boolean;
+  truncated?: boolean;
   totalMessages?: number;
   nextCursor?: number | null;
   wavePrompts?: Record<string, string>;
   pinnedArtifacts?: AgentGroupArtifactRow[];
   tasks: AgentTaskRow[];
   messages: AgentMessageRow[];
+}
+
+function applyThreadSizeBudget(result: ReadThreadResult, maxChars: number): ReadThreadResult {
+  const budget = Math.max(8000, Math.min(220000, Math.floor(maxChars)));
+  const serialized = JSON.stringify(result);
+  if (serialized.length <= budget) {
+    return result;
+  }
+  // Keep newest messages first and trim older message bodies until under budget.
+  const trimmedMessages = [...result.messages];
+  let truncated = false;
+  while (trimmedMessages.length > 5 && JSON.stringify({ ...result, messages: trimmedMessages }).length > budget) {
+    trimmedMessages.shift();
+    truncated = true;
+  }
+  const cappedMessages = trimmedMessages.map((m) =>
+    m.body.length > 2000
+      ? { ...m, body: `${m.body.slice(0, 2000)}...[truncated]` }
+      : m,
+  );
+  const cappedTasks = result.tasks.map((t) =>
+    t.payload.length > 2000
+      ? { ...t, payload: `${t.payload.slice(0, 2000)}...[truncated]` }
+      : t,
+  );
+  return {
+    ...result,
+    truncated: truncated || JSON.stringify({ ...result, messages: cappedMessages, tasks: cappedTasks }).length < serialized.length,
+    tasks: cappedTasks,
+    messages: cappedMessages,
+  };
 }
 
 export async function readAgentThread(
@@ -1647,16 +1695,20 @@ export async function readAgentThread(
     }
   }
 
+  const maxChars = options?.maxChars ?? 120000;
   if (!options?.compact) {
-    return {
-      threadId: trimmed,
-      waveId: cleanWave,
-      ...(options?.limit !== undefined || options?.cursor !== undefined
-        ? { totalMessages, nextCursor }
-        : {}),
-      tasks: tasksRes.results,
-      messages: slicedMessages,
-    };
+    return applyThreadSizeBudget(
+      {
+        threadId: trimmed,
+        waveId: cleanWave,
+        ...(options?.limit !== undefined || options?.cursor !== undefined
+          ? { totalMessages, nextCursor }
+          : {}),
+        tasks: tasksRes.results,
+        messages: slicedMessages,
+      },
+      maxChars,
+    );
   }
 
   // Compact mode: deduplicate repeated wave broadcast prompts & include pinned group artifacts.
@@ -1723,17 +1775,20 @@ export async function readAgentThread(
     }
   }
 
-  return {
-    threadId: trimmed,
-    waveId: cleanWave,
-    compact: true,
-    totalMessages,
-    nextCursor,
-    wavePrompts,
-    ...(pinnedArtifacts ? { pinnedArtifacts } : {}),
-    tasks: compactTasks,
-    messages: compactMessages,
-  };
+  return applyThreadSizeBudget(
+    {
+      threadId: trimmed,
+      waveId: cleanWave,
+      compact: true,
+      totalMessages,
+      nextCursor,
+      wavePrompts,
+      ...(pinnedArtifacts ? { pinnedArtifacts } : {}),
+      tasks: compactTasks,
+      messages: compactMessages,
+    },
+    maxChars,
+  );
 }
 
 export async function maybeSendBusWakePing(
@@ -1902,8 +1957,8 @@ export type AgentGroupStatus = "active" | "paused" | "completed" | "archived";
 export type GroupMemberRole = "lead" | "member" | "reviewer";
 export type GroupArtifactKind = "pr" | "branch" | "commit" | "spec" | "doc" | "url" | "note";
 
-export const GROUP_DEFAULT_MAX_HOPS = 10;
-export const GROUP_HARD_MAX_HOPS = 25;
+export const GROUP_DEFAULT_MAX_HOPS = 25;
+export const GROUP_HARD_MAX_HOPS = 100;
 
 const GROUP_ID_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
 const ARTIFACT_KEY_RE = /^[a-z0-9][a-z0-9._-]{1,63}$/;

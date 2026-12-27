@@ -67,6 +67,7 @@ function loadSavedMode(): AgentMode {
 export function App() {
   const [tab, setTab] = useState<TabId>("agent");
   const [agentMode, setAgentMode] = useState<AgentMode>(loadSavedMode);
+  const [authUser, setAuthUser] = useState<string | null>(null);
   const [syncStatus, setSyncStatus] = useState<string>("");
   const [diffText, setDiffText] = useState(SAMPLE_MODIFIED);
   const [conflictText, setConflictText] = useState(SAMPLE_CONFLICT);
@@ -86,11 +87,27 @@ export function App() {
   useEffect(() => {
     void (async () => {
       try {
-        const res = await fetch("/api/settings/mode");
-        if (!res.ok) return;
+        const meRes = await fetch("/auth/me", { credentials: "same-origin" });
+        if (meRes.ok) {
+          const me = (await meRes.json()) as { authenticated?: boolean; login?: string };
+          setAuthUser(me.authenticated && me.login ? me.login : null);
+        }
+      } catch {
+        setAuthUser(null);
+      }
+
+      try {
+        const res = await fetch("/api/settings/mode", { credentials: "same-origin" });
+        if (!res.ok) {
+          if (res.status === 401) {
+            setSyncStatus("Not signed in — sign in with GitHub to sync live Worker mode.");
+          }
+          return;
+        }
         const data = (await res.json()) as { mode?: string };
         if (data.mode === "full" || data.mode === "guarded") {
           setAgentMode(data.mode);
+          setSyncStatus("Synced with live Worker KV");
           try {
             localStorage.setItem(MODE_STORAGE_KEY, data.mode);
           } catch {
@@ -98,33 +115,46 @@ export function App() {
           }
         }
       } catch {
-        // offline or unauthenticated; keep local preference
+        setSyncStatus("Offline — unable to reach Worker.");
       }
     })();
   }, []);
 
+  async function handleSignOut() {
+    await fetch("/auth/logout", { method: "POST", credentials: "same-origin" });
+    setAuthUser(null);
+    setSyncStatus("Signed out — sign in with GitHub to sync live Worker mode.");
+  }
+
   async function toggleAgentMode() {
-    const next: AgentMode = agentMode === "full" ? "guarded" : "full";
-    setAgentMode(next);
-    try {
-      localStorage.setItem(MODE_STORAGE_KEY, next);
-    } catch {
-      // ignore storage errors
-    }
-    setSyncStatus("Saving...");
+    const prev = agentMode;
+    const next: AgentMode = prev === "full" ? "guarded" : "full";
+    setSyncStatus("Saving to Worker KV...");
     try {
       const res = await fetch("/api/settings/mode", {
         method: "PUT",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ mode: next }),
       });
       if (res.ok) {
-        setSyncStatus("Synced to Worker KV");
+        setAgentMode(next);
+        try {
+          localStorage.setItem(MODE_STORAGE_KEY, next);
+        } catch {
+          // ignore storage errors
+        }
+        setSyncStatus("Synced to live Worker KV");
+      } else if (res.status === 401) {
+        setAgentMode(prev);
+        setSyncStatus("Not signed in (HTTP 401) — tap Sign in with GitHub first.");
       } else {
-        setSyncStatus("Saved locally (sign in via OAuth to sync Worker KV)");
+        setAgentMode(prev);
+        setSyncStatus(`Failed to save mode (HTTP ${res.status}).`);
       }
     } catch {
-      setSyncStatus("Saved locally");
+      setAgentMode(prev);
+      setSyncStatus("Network error — mode not changed on Worker.");
     }
   }
 
@@ -244,9 +274,20 @@ export function App() {
     <div class="app">
       <header class="topbar">
         <span class="brand">PocketCursor</span>
-        <span class={`badge ${agentMode === "full" ? "badge-full" : ""}`}>
-          {agentMode === "full" ? "Full Agentic: ON · GCP Locked" : "Guarded Mode · GCP Ready"}
-        </span>
+        <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+          <span class={`badge ${agentMode === "full" ? "badge-full" : ""}`}>
+            {agentMode === "full" ? "Full Agentic: ON · GCP Locked" : "Guarded Mode · GCP Ready"}
+          </span>
+          {authUser ? (
+            <button type="button" class="badge" onClick={() => void handleSignOut()} title="Sign out">
+              @{authUser} · Sign out
+            </button>
+          ) : (
+            <a class="badge" href="/auth/login" style={{ textDecoration: "none" }}>
+              Sign in with GitHub
+            </a>
+          )}
+        </div>
       </header>
 
       <main class="main">
