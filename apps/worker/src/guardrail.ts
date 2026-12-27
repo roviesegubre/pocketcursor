@@ -186,13 +186,9 @@ export function validatePatchMetadata(
   if (!proposal.edits.length) {
     throw new Error("Patch proposal must include at least one file edit.");
   }
-  if (proposal.edits.length > policy.maxFilesPerPatch) {
-    throw new Error(
-      `Patch proposal contains ${proposal.edits.length} files, exceeding the max of ${policy.maxFilesPerPatch}.`,
-    );
-  }
 
-  const seenPaths = new Set<string>();
+  const uniquePaths = new Set<string>();
+  const createdPaths = new Set<string>();
   const encoder = new TextEncoder();
   const limitLabel =
     policy.maxFileBytes === MAX_FILE_BYTES
@@ -205,18 +201,26 @@ export function validatePatchMetadata(
     if (check.blocked) {
       throw new Error(check.reason ?? `Blocked path: ${normalized}`);
     }
-    if (seenPaths.has(normalized)) {
-      throw new Error(`Duplicate file path in single atomic patch: ${normalized}`);
+    if (edit.create) {
+      if (!policy.allowCreateFiles) {
+        throw new Error(`Creating new file '${normalized}' requires Full Agentic mode.`);
+      }
+      if (uniquePaths.has(normalized) || createdPaths.has(normalized)) {
+        throw new Error(`Duplicate create for file path in single atomic patch: ${normalized}`);
+      }
+      createdPaths.add(normalized);
     }
-    seenPaths.add(normalized);
-
-    if (edit.create && !policy.allowCreateFiles) {
-      throw new Error(`Creating new file '${normalized}' requires Full Agentic mode.`);
-    }
+    uniquePaths.add(normalized);
 
     if (encoder.encode(edit.newText).byteLength > policy.maxFileBytes) {
       throw new Error(`Patch payload for ${normalized} exceeds ${limitLabel} limit.`);
     }
+  }
+
+  if (uniquePaths.size > policy.maxFilesPerPatch) {
+    throw new Error(
+      `Patch proposal touches ${uniquePaths.size} files, exceeding the max of ${policy.maxFilesPerPatch}.`,
+    );
   }
 }
 
@@ -236,29 +240,28 @@ export async function executeGuardedPatch(
     throw new Error(`Unable to resolve base branch '${baseBranch}' in ${proposal.owner}/${proposal.repo}.`);
   }
 
-  // Phase 1: Validate and compute ALL updated contents in memory (zero-or-all atomicity)
-  const stagedFiles: Array<{ path: string; content: string }> = [];
+  // Phase 1: Validate and compute ALL updated contents in memory (zero-or-all atomicity).
+  // Supports multiple sequential edit hunks targeting the same file path in one call.
+  const stagedMap = new Map<string, string>();
   for (const edit of proposal.edits) {
     const normalizedPath = normalizeRepoPath(edit.path);
     if (edit.create && policy.allowCreateFiles) {
-      stagedFiles.push({ path: normalizedPath, content: edit.newText });
+      stagedMap.set(normalizedPath, edit.newText);
       continue;
     }
-    const originalContent = await client.getFileContent(
-      proposal.owner,
-      proposal.repo,
-      normalizedPath,
-      baseSha,
-    );
+    const baseContent =
+      stagedMap.get(normalizedPath) ??
+      (await client.getFileContent(proposal.owner, proposal.repo, normalizedPath, baseSha));
     const updatedContent = applyUniquePatch(
       normalizedPath,
-      originalContent,
+      baseContent,
       edit.oldText ?? "",
       edit.newText,
       policy.maxFileBytes,
     );
-    stagedFiles.push({ path: normalizedPath, content: updatedContent });
+    stagedMap.set(normalizedPath, updatedContent);
   }
+  const stagedFiles = [...stagedMap.entries()].map(([path, content]) => ({ path, content }));
 
   // Phase 2: Write blobs, tree, commit, non-force ref update, and PR
   const treeEntries: Array<{ path: string; sha: string }> = [];

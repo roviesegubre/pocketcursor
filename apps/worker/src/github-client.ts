@@ -241,4 +241,165 @@ export class RestGitHubClient implements GitHubWriteClient {
     ];
     return lines.join("\n");
   }
+
+  async getPullRequestDiff(
+    owner: string,
+    repo: string,
+    prNumber: number,
+    options?: { path?: string; maxChars?: number },
+  ): Promise<string> {
+    const maxChars = Math.max(4000, Math.min(200000, Math.floor(options?.maxChars ?? 64000)));
+    const filterPath = options?.path?.trim().replace(/^\.\//, "");
+    const files = await this.request<
+      Array<{
+        filename: string;
+        status: string;
+        additions: number;
+        deletions: number;
+        changes: number;
+        patch?: string;
+      }>
+    >(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${prNumber}/files?per_page=100`,
+    );
+
+    const matched = filterPath
+      ? files.filter((f) => f.filename === filterPath || f.filename.startsWith(filterPath))
+      : files;
+
+    if (matched.length === 0) {
+      return filterPath
+        ? `No changed files matching '${filterPath}' in PR #${prNumber}.`
+        : `No changed files found in PR #${prNumber}.`;
+    }
+
+    const parts: string[] = [
+      `PR #${prNumber} diff (${matched.length} file${matched.length === 1 ? "" : "s"}):`,
+    ];
+    let totalLen = parts[0]!.length;
+    let truncated = false;
+
+    for (const f of matched) {
+      const header = `\n=== ${f.filename} (${f.status}, +${f.additions}/-${f.deletions}) ===\n`;
+      const body = f.patch ?? "(binary or patch omitted by GitHub)";
+      const block = `${header}${body}`;
+      if (totalLen + block.length > maxChars) {
+        const remaining = Math.max(0, maxChars - totalLen);
+        if (remaining > 120) {
+          parts.push(block.slice(0, remaining));
+        }
+        truncated = true;
+        break;
+      }
+      parts.push(block);
+      totalLen += block.length;
+    }
+
+    if (truncated) {
+      parts.push(
+        `\n...[diff truncated at ${maxChars} chars; pass 'path' to inspect a specific file]`,
+      );
+    }
+    return parts.join("");
+  }
+
+  async mergePullRequest(
+    owner: string,
+    repo: string,
+    prNumber: number,
+    options?: {
+      mergeMethod?: "squash" | "merge" | "rebase";
+      deleteBranch?: boolean;
+      commitTitle?: string;
+      requirePassingChecks?: boolean;
+    },
+  ): Promise<{
+    merged: boolean;
+    sha: string;
+    message: string;
+    prNumber: number;
+    headBranch: string;
+    baseBranch: string;
+    branchDeleted: boolean;
+  }> {
+    const pr = await this.request<{
+      number: number;
+      title: string;
+      state: string;
+      draft: boolean;
+      mergeable: boolean | null;
+      head: { ref: string; sha: string };
+      base: { ref: string };
+    }>(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${prNumber}`);
+
+    if (pr.state !== "open") {
+      throw new Error(`PR #${prNumber} is '${pr.state}', not open.`);
+    }
+    if (pr.draft) {
+      throw new Error(`PR #${prNumber} is still a Draft PR. Mark it ready before merging.`);
+    }
+
+    if (options?.requirePassingChecks !== false) {
+      const checks = await this.request<{
+        check_runs: Array<{ name: string; status: string; conclusion: string | null }>;
+      }>(
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(pr.head.sha)}/check-runs`,
+      );
+      const allowedConclusions = new Set(["success", "neutral", "skipped"]);
+      const blocking = checks.check_runs.filter(
+        (c) => c.status !== "completed" || !c.conclusion || !allowedConclusions.has(c.conclusion),
+      );
+      if (blocking.length > 0) {
+        const summary = blocking
+          .map((c) => `${c.name}=${c.status}/${c.conclusion ?? "pending"}`)
+          .join(", ");
+        throw new Error(`PR #${prNumber} has non-passing check runs: ${summary}`);
+      }
+    }
+
+    const mergeMethod = options?.mergeMethod ?? "squash";
+    const mergeRes = await this.request<{ merged: boolean; sha: string; message: string }>(
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${prNumber}/merge`,
+      {
+        method: "PUT",
+        body: JSON.stringify({
+          merge_method: mergeMethod,
+          sha: pr.head.sha,
+          ...(options?.commitTitle ? { commit_title: options.commitTitle } : {}),
+        }),
+      },
+    );
+
+    let branchDeleted = false;
+    const headRef = pr.head.ref;
+    if (
+      mergeRes.merged &&
+      options?.deleteBranch !== false &&
+      headRef &&
+      headRef !== pr.base.ref &&
+      headRef !== "main" &&
+      headRef !== "master"
+    ) {
+      try {
+        const encodedBranch = headRef.split("/").map(encodeURIComponent).join("/");
+        await this.request(
+          `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/git/refs/heads/${encodedBranch}`,
+          { method: "DELETE" },
+        );
+        branchDeleted = true;
+      } catch {
+        // Branch may already be deleted by GitHub auto-delete setting.
+      }
+    }
+
+    return {
+      merged: mergeRes.merged,
+      sha: mergeRes.sha,
+      message: mergeRes.message,
+      prNumber: pr.number,
+      headBranch: headRef,
+      baseBranch: pr.base.ref,
+      branchDeleted,
+    };
+  }
 }

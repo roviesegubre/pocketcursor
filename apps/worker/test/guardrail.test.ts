@@ -196,4 +196,50 @@ describe("executeGuardedPatch atomic execution", () => {
       ),
     ).rejects.toThrow(/512 KiB/i);
   });
+
+  it("applies multiple sequential edit hunks to the same file in one atomic patch", async () => {
+    let writtenContent = "";
+    const client = {
+      async getDefaultBranch() {
+        return "main";
+      },
+      async getRefSha(_o: string, _r: string, branch: string) {
+        return branch === "main" ? "base-sha" : null;
+      },
+      async getFileContent() {
+        return "line one\nline two\nline three\n";
+      },
+      async createBlob(_o: string, _r: string, content: string) {
+        writtenContent = content;
+        return "blob-sha";
+      },
+      async createTree() {
+        return "tree-sha";
+      },
+      async createCommit() {
+        return "commit-sha";
+      },
+      async upsertBranchRef() {},
+      async findOrCreateDraftPr() {
+        return { number: 99, htmlUrl: "https://github.com/o/r/pull/99" };
+      },
+    };
+
+    const res = await executeGuardedPatch(
+      {
+        owner: "o",
+        repo: "r",
+        branch: "agent/multi-hunk",
+        commitMessage: "multi hunk",
+        prTitle: "Multi hunk",
+        edits: [
+          { path: "src/app.ts", oldText: "line one", newText: "LINE 1" },
+          { path: "src/app.ts", oldText: "line three", newText: "LINE 3" },
+        ],
+      },
+      client,
+    );
+    expect(res.filesUpdated).toEqual(["src/app.ts"]);
+    expect(writtenContent).toBe("LINE 1\nline two\nLINE 3\n");
+  });
 });

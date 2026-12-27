@@ -68,21 +68,36 @@ export function createMockBusDb(): D1Database {
           return { meta: { changes: existing ? 1 : 0 } };
         }
         if (normalized.startsWith("INSERT INTO agent_directory")) {
-          const [address, description, wake_mode, trigger_tag, conversation_id, updateConv] =
-            params as [
-              string,
-              string,
-              AgentDirectoryEntry["wake_mode"],
-              string,
-              string | null,
-              number,
-            ];
+          const [
+            address,
+            description,
+            wake_mode,
+            trigger_tag,
+            conversation_id,
+            wake_cooldown_sec,
+            updateConv,
+            updateCooldown,
+          ] = params as [
+            string,
+            string,
+            AgentDirectoryEntry["wake_mode"],
+            string,
+            string | null,
+            number,
+            number,
+            number,
+          ];
           const existing = directory.get(address);
           const nextConversationId = existing
             ? updateConv === 1
               ? conversation_id
               : (existing.conversation_id ?? null)
             : conversation_id;
+          const nextCooldown = existing
+            ? updateCooldown === 1
+              ? wake_cooldown_sec
+              : (existing.wake_cooldown_sec ?? 900)
+            : wake_cooldown_sec;
           directory.set(address, {
             address,
             description,
@@ -90,7 +105,7 @@ export function createMockBusDb(): D1Database {
             trigger_tag,
             conversation_id: nextConversationId,
             last_woken_at: existing?.last_woken_at ?? null,
-            wake_cooldown_sec: existing?.wake_cooldown_sec ?? 900,
+            wake_cooldown_sec: nextCooldown,
             updated_at: "2026-12-23T00:00:00Z",
           });
           return { success: true, meta: { changes: 1 } };
@@ -1034,10 +1049,10 @@ describe("Agent Bus Groups (shared goal instances)", () => {
 
 describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
   it("uses wave-level hop counting, 10/25 group hop caps, and 80% soft warnings", async () => {
-    expect(GROUP_DEFAULT_MAX_HOPS).toBe(10);
-    expect(GROUP_HARD_MAX_HOPS).toBe(25);
-    expect(clampGroupMaxHops(undefined)).toBe(10);
-    expect(clampGroupMaxHops(50)).toBe(25);
+    expect(GROUP_DEFAULT_MAX_HOPS).toBe(25);
+    expect(GROUP_HARD_MAX_HOPS).toBe(100);
+    expect(clampGroupMaxHops(undefined)).toBe(25);
+    expect(clampGroupMaxHops(250)).toBe(100);
     expect(computeHopWarning(7, 10)).toBeNull();
     expect(computeHopWarning(8, 10)).toContain("8/10");
     expect(computeHopWarning(11, 10)).toBeNull();
@@ -2087,5 +2102,53 @@ describe("hybrid doorbell dynamic conversation_id", () => {
     });
     expect(reviewed.targetConversationId).toBe("c_qaops456");
     expect(reviewed.directWakeHint).toContain("c_qaops456");
+  });
+
+  it("supports configurable wakeCooldownSec, higher group hop cap, and maxChars thread budget", async () => {
+    const db = createMockBusDb();
+    const fast = await registerAgent(db, {
+      address: "main-update",
+      description: "Summary listener",
+      wakeMode: "email",
+      wakeCooldownSec: 120,
+    });
+    expect(fast.wake_cooldown_sec).toBe(120);
+
+    // Omitting wakeCooldownSec preserves existing value
+    const preserved = await registerAgent(db, {
+      address: "main-update",
+      description: "Summary listener v2",
+      wakeMode: "email",
+    });
+    expect(preserved.wake_cooldown_sec).toBe(120);
+
+    // Group hop cap now allows up to 100
+    const grp = await createAgentGroup(db, {
+      id: "group-big-hops",
+      name: "Big Hops",
+      goal: "Test 60 hops",
+      coordinatorAddress: "main-update",
+      members: ["main-update", "peer-role"],
+      maxHops: 60,
+    });
+    expect(grp.max_hops).toBe(60);
+
+    // maxChars caps huge threads cleanly
+    const bigBody = "x".repeat(4000);
+    let tid = "";
+    for (let i = 0; i < 6; i++) {
+      const r = await postAgentMessage(db, {
+        fromAddress: "main-update",
+        toAddress: "main-update",
+        ...(tid ? { threadId: tid } : {}),
+        body: `msg-${i} ${bigBody}`,
+        createTask: false,
+        wake: false,
+      });
+      tid = r.threadId;
+    }
+    const read = await readAgentThread(db, tid, undefined, { maxChars: 9000 });
+    expect(read.truncated).toBe(true);
+    expect(read.messages.some((m) => m.body.includes("...[truncated]"))).toBe(true);
   });
 });
