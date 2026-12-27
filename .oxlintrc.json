@@ -1,0 +1,71 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript", "unicorn", "oxc"],
+  "ignorePatterns": ["apps/pwa/dist/**", "node_modules/**", ".wrangler/**"],
+  "rules": {
+    "eqeqeq": "error",
+    "typescript/no-explicit-any": "error",
+    "typescript/no-misused-promises": "error",
+    "no-restricted-globals": [
+      "error",
+      {
+        "name": "setInterval",
+        "message": "Avoid setInterval polling loops. Use Worker cron triggers, Durable Object alarms, or explicit user/event-driven updates instead."
+      }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["apps/worker/src/**/*.ts"],
+      "rules": {
+        "no-restricted-globals": [
+          "error",
+          {
+            "name": "setInterval",
+            "message": "Do not use setInterval in Worker/DO code. Use Worker cron triggers or Durable Object alarms so idle connections hibernate cleanly."
+          },
+          {
+            "name": "setTimeout",
+            "message": "Do not use setTimeout in Worker/DO code. Use Durable Object alarms, Worker cron triggers, or explicit async flows instead of timer workarounds."
+          }
+        ],
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/pwa/**", "**/apps/pwa/**"],
+                "message": "apps/worker must not import from apps/pwa. Share pure logic via a dedicated module or communicate over HTTP/WebSocket APIs."
+              },
+              {
+                "group": ["preact", "preact/*", "codemirror", "@codemirror/*"],
+                "message": "Do not import browser UI packages into apps/worker."
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "files": ["apps/pwa/src/**/*.ts", "apps/pwa/src/**/*.tsx"],
+      "rules": {
+        "no-console": "error",
+        "no-restricted-imports": [
+          "error",
+          {
+            "patterns": [
+              {
+                "group": ["**/worker/**", "**/apps/worker/**"],
+                "message": "apps/pwa must not import from apps/worker. Call /api/* endpoints instead so Worker internals stay decoupled from the client bundle."
+              },
+              {
+                "group": ["agents", "agents/*", "@cloudflare/workers-oauth-provider", "@modelcontextprotocol/*"],
+                "message": "Do not import Worker/MCP server packages into apps/pwa. Call /api/* endpoints instead."
+              }
+            ]
+          }
+        ]
+      }
+    }
+  ]
+}
