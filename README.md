@@ -46,3 +46,7 @@ pnpm exec wrangler deploy --dry-run
 - **Optional Webhooks, Push & Bus Doorbell:** `GITHUB_WEBHOOK_SECRET`, `NTFY_TOPIC`, `BUS_WAKE_WEBHOOK_URL`, `BUS_WAKE_WEBHOOK_SECRET`
 
 Never place secrets in `wrangler.jsonc` or plain-text Cloudflare **Variables**.
+
+## Code Graph (`graphify-data`)
+- Coding and review agents can fetch the latest deterministic AST code graph directly from the `graphify-data` branch (`graph.json` and `GRAPH_REPORT.md`) via `read_file(..., ref: "graphify-data")` or `git fetch origin graphify-data`.
+- Rebuilt automatically on push to `main` via `.github/workflows/graphify.yml` (`graphify update . --force`, zero LLM cost); keep `graphify-out/` out of `main` and PR diffs.

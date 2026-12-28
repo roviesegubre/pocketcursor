@@ -1,0 +1,2 @@
+# Treat Google Apps Script (.gs) files as JavaScript for AST extraction
+language.gs=javascript

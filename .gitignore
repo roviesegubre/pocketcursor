@@ -12,3 +12,7 @@ dist/
 *.p12
 *.pfx
 credentials.json
+
+# Graphify local outputs
+graphify-out/
+graphify-queries.log
