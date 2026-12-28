@@ -2,6 +2,8 @@
 
 Reusable collaboration template for **InkDrop**, **ShortForm**, and all future autonomous agent teams using PocketCursor's Agent Bus.
 
+> **Coding baseline:** Follow the smallest-complete-change (Ponytail) rules in [`AGENTS.md`](../AGENTS.md) on all code changes.
+
 ## 1. Frame First, Code Second (2-Phase Threads)
 
 - **When to frame (`sopTemplate: "frame-proposal"`):** Multi-file features, cross-domain changes, schema/API shifts, or anything ambiguous.
