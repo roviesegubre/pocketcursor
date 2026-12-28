@@ -31,7 +31,7 @@ import { gcpApiRequest, getGcpConfigStatus, resolveGcpProjectId } from "./gcp";
 import { mintGuardedWriteToken, mintReadOnlyRepoToken } from "./github-app";
 import { RestGitHubClient } from "./github-client";
 import { DEFAULT_BRANCH_PREFIX, executeGuardedPatch } from "./guardrail";
-import { toPlainTextResult } from "./mcp-format";
+import { appendLargeOutputNudge, toPlainTextResult } from "./mcp-format";
 
 export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpServer {
   const server = new McpServer({
@@ -241,7 +241,9 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       const client = new RestGitHubClient(minted.token);
       const targetRef = ref?.trim() || (await client.getDefaultBranch(owner, repo));
       const content = await client.getFileContent(owner, repo, path, targetRef);
-      return toPlainTextResult(`# ${owner}/${repo}@${targetRef}:${path}\n\n${content}`);
+      return toPlainTextResult(
+        appendLargeOutputNudge(`# ${owner}/${repo}@${targetRef}:${path}\n\n${content}`, "read_file"),
+      );
     },
   );
 
@@ -329,7 +331,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       const minted = await mintReadOnlyRepoToken(env, owner, repo);
       const client = new RestGitHubClient(minted.token);
       const diff = await client.getPullRequestDiff(owner, repo, prNumber, { path, maxChars });
-      return toPlainTextResult(diff);
+      return toPlainTextResult(appendLargeOutputNudge(diff, "get_pr_diff"));
     },
   );
 

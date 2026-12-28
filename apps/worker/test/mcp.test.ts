@@ -1,6 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { isLoginAllowed, parseAllowedLogins } from "../src/auth";
-import { toPlainTextResult } from "../src/mcp-format";
+import {
+  appendLargeOutputNudge,
+  LARGE_OUTPUT_NUDGE_THRESHOLD_CHARS,
+  toPlainTextResult,
+} from "../src/mcp-format";
 
 describe("plain-text MCP formatting", () => {
   it("always emits plain type: 'text' content blocks and never EmbeddedResource", () => {
@@ -27,5 +31,26 @@ describe("fail-closed ALLOWED_GITHUB_LOGINS guard", () => {
     expect(isLoginAllowed("roviesegubre", "roviesegubre")).toBe(true);
     expect(isLoginAllowed("RovieSegubre", "roviesegubre")).toBe(true);
     expect(isLoginAllowed("intruder", "roviesegubre")).toBe(false);
+  });
+});
+
+describe("large-output delegation nudges", () => {
+  it("leaves small read_file and get_pr_diff outputs untouched", () => {
+    expect(appendLargeOutputNudge("small file", "read_file")).toBe("small file");
+    expect(appendLargeOutputNudge("small diff", "get_pr_diff")).toBe("small diff");
+  });
+
+  it("appends swarm_scout nudge when read_file exceeds threshold", () => {
+    const big = "x".repeat(LARGE_OUTPUT_NUDGE_THRESHOLD_CHARS + 1);
+    const out = appendLargeOutputNudge(big, "read_file");
+    expect(out).toContain("swarm_scout");
+    expect(out).toContain("<200-word file:line");
+  });
+
+  it("appends path and swarm_scout nudge when get_pr_diff is truncated or large", () => {
+    const truncated = "diff body\n...[diff truncated at 4000 chars; pass 'path' to inspect a specific file]";
+    const out = appendLargeOutputNudge(truncated, "get_pr_diff");
+    expect(out).toContain("pass 'path'");
+    expect(out).toContain("swarm_scout");
   });
 });
