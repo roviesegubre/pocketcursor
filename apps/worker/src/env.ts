@@ -17,6 +17,7 @@ export interface Env {
   BUS_WAKE_WEBHOOK_SECRET?: string;
   ALLOWED_GITHUB_LOGINS?: string;
   BRANCH_PREFIX?: string;
+  SWEEP_REPOS?: string;
   ENVIRONMENT?: string;
   GITHUB_APP_ID: string;
   GITHUB_APP_CLIENT_ID: string;
