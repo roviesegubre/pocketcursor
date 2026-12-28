@@ -2264,4 +2264,63 @@ describe("hybrid doorbell dynamic conversation_id", () => {
     expect(reviewed.task.review_notes).toContain("Risk: Needs pricing tier check before shipping");
     expect(wokeTargets).toContain("main-update");
   });
+
+  it("bypasses wake cooldown for main-update while keeping cooldown on peer roles", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, {
+      address: "main-update",
+      description: "Summary feed",
+      wakeMode: "email",
+      wakeCooldownSec: 180,
+    });
+    await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder",
+      wakeMode: "email",
+      wakeCooldownSec: 180,
+    });
+
+    let webhookCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      webhookCalls += 1;
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    };
+    const fakeEnv = {
+      BUS_WAKE_WEBHOOK_URL: "https://example.test/wake",
+      BUS_WAKE_WEBHOOK_SECRET: "secret",
+    } as unknown as Env;
+
+    const nowMs = Date.parse("2026-12-28T03:00:00.000Z");
+    const makePosted = (toAddress: string, taskId: string | null) => ({
+      threadId: "thread-cooldown-bypass",
+      taskId,
+      fromAddress: "inkdrop-qa-ops",
+      toAddress,
+      hopCount: 1,
+      maxHops: 6,
+      hopLimitReached: false,
+      hopWarning: null,
+      isWake: true,
+      waveId: null,
+      shouldWake: true,
+      triggerTag: `[PC-BUS] to:${toAddress}`,
+      taskStatus: taskId ? ("pending" as const) : null,
+    });
+
+    // Back-to-back task-less pings to main-update both send without dropping
+    const firstMain = await maybeSendBusWakePing(fakeEnv, makePosted("main-update", null), mockFetch, { db, nowMs });
+    const secondMain = await maybeSendBusWakePing(fakeEnv, makePosted("main-update", null), mockFetch, { db, nowMs: nowMs + 30_000 });
+    expect(firstMain.sent).toBe(true);
+    expect(secondMain.sent).toBe(true);
+    expect(secondMain.wakeDeferred).toBeUndefined();
+
+    // Regular peer roles still enforce their 180s cooldown
+    const firstPeer = await maybeSendBusWakePing(fakeEnv, makePosted("inkdrop-builder", "task-peer-1"), mockFetch, { db, nowMs });
+    const secondPeer = await maybeSendBusWakePing(fakeEnv, makePosted("inkdrop-builder", "task-peer-2"), mockFetch, { db, nowMs: nowMs + 30_000 });
+    expect(firstPeer.sent).toBe(true);
+    expect(secondPeer.sent).toBe(false);
+    expect(secondPeer.reason).toBe("wake_cooldown_deferred");
+    expect(secondPeer.wakeDeferred).toBe(true);
+    expect(webhookCalls).toBe(3);
+  });
 });
