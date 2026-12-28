@@ -24,6 +24,7 @@ import {
   wakeAgentRoles,
 } from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode } from "./agent-mode";
+import { runNightlySweep } from "./nightly-sweep";
 import { runWorkersAiScout } from "./scout";
 import type { AuthProps, Env } from "./env";
 import { gcpApiRequest, getGcpConfigStatus, resolveGcpProjectId } from "./gcp";
@@ -701,6 +702,24 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
     async () => {
       const db = requireBusDb(env);
       const result = await runAgentBusMaintenance(db, env);
+      return toPlainTextResult(JSON.stringify(result, null, 2));
+    },
+  );
+
+  server.tool(
+    "agent_run_nightly_sweep",
+    "Run the read-only overnight sweep on demand: runs Agent Bus maintenance, checks stale/blocked tasks and open PR/CI status across configured repos, summarizes findings via free-tier Workers AI scout when needed, and optionally pings main-update.",
+    {
+      repos: z.array(z.string().min(3)).optional(),
+      notify: z.boolean().optional(),
+    },
+    async ({ repos, notify }) => {
+      const db = requireBusDb(env);
+      const result = await runNightlySweep(db, env, {
+        trigger: "manual",
+        repos,
+        notify: notify ?? false,
+      });
       return toPlainTextResult(JSON.stringify(result, null, 2));
     },
   );

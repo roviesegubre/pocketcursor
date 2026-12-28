@@ -33,6 +33,7 @@ import {
 } from "./agent-bus";
 import { getAgentMode, getPolicyForMode, setAgentMode, type AgentMode } from "./agent-mode";
 import { authenticateBrowserSession, createDefaultHandler } from "./auth";
+import { isNightlySweepWindow, runNightlySweep } from "./nightly-sweep";
 import type { AuthProps, Env } from "./env";
 import {
   GcpGuardError,
@@ -491,6 +492,29 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
       }
     }
 
+    if (request.method === "POST" && url.pathname === "/api/bus/nightly-sweep") {
+      try {
+        const db = requireBusDb(env);
+        const body = (await request.json().catch(() => ({}))) as {
+          repos?: string[];
+          notify?: boolean;
+          force?: boolean;
+        };
+        const result = await runNightlySweep(db, env, {
+          trigger: "manual",
+          repos: body.repos,
+          notify: body.notify ?? false,
+          force: body.force,
+        });
+        return Response.json(result);
+      } catch (err) {
+        if (err instanceof AgentBusError) {
+          return Response.json({ error: err.message }, { status: err.status });
+        }
+        return Response.json({ error: "Nightly sweep failed" }, { status: 500 });
+      }
+    }
+
     if (request.method === "GET" && url.pathname === "/api/events") {
       if (!env.COCKPIT_DB) {
         return Response.json({ events: [], note: "COCKPIT_DB not configured yet" });
@@ -706,8 +730,20 @@ export default {
   },
   async scheduled(_controller: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     if (!env.COCKPIT_DB) return;
+    const db = env.COCKPIT_DB;
+    const nowMs = Date.now();
     ctx.waitUntil(
-      runAgentBusMaintenance(env.COCKPIT_DB, env).then(() => undefined),
+      (async () => {
+        const maintenance = await runAgentBusMaintenance(db, env, undefined, nowMs);
+        if (isNightlySweepWindow(nowMs)) {
+          await runNightlySweep(db, env, {
+            trigger: "cron",
+            notify: true,
+            precomputedMaintenance: maintenance,
+            nowMs,
+          });
+        }
+      })(),
     );
   },
 } satisfies ExportedHandler<Env>;

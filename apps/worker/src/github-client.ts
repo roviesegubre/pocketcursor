@@ -212,6 +212,49 @@ export class RestGitHubClient implements GitHubWriteClient {
     return { number: created.number, htmlUrl: created.html_url };
   }
 
+  async listOpenPullRequests(
+    owner: string,
+    repo: string,
+    limit = 10,
+  ): Promise<Array<{ number: number; title: string; draft: boolean; headRef: string; htmlUrl: string; checks: string }>> {
+    const pulls = await this.request<
+      Array<{
+        number: number;
+        title: string;
+        draft: boolean;
+        html_url: string;
+        head: { ref: string; sha: string };
+      }>
+    >(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&per_page=${Math.min(limit, 20)}`);
+    const results = [];
+    for (const pr of pulls.slice(0, limit)) {
+      const checksRes = await this.request<{
+        check_runs: Array<{ name: string; status: string; conclusion: string | null }>;
+      }>(
+        `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(pr.head.sha)}/check-runs`,
+      );
+      const failing = checksRes.check_runs.filter((c) => c.conclusion === "failure" || c.conclusion === "timed_out");
+      const pending = checksRes.check_runs.filter((c) => c.status !== "completed");
+      const checks =
+        failing.length > 0
+          ? `failing (${failing.map((c) => c.name).join(", ")})`
+          : pending.length > 0
+            ? `pending (${pending.length})`
+            : checksRes.check_runs.length > 0
+              ? `green (${checksRes.check_runs.length})`
+              : "none";
+      results.push({
+        number: pr.number,
+        title: pr.title,
+        draft: pr.draft,
+        headRef: pr.head.ref,
+        htmlUrl: pr.html_url,
+        checks,
+      });
+    }
+    return results;
+  }
+
   async getPullRequestStatus(owner: string, repo: string, prNumber: number): Promise<string> {
     const pr = await this.request<{
       number: number;
