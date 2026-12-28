@@ -1,0 +1,28 @@
+# Dependencies & caches
+node_modules/
+.venv/
+__pycache__/
+.wrangler/
+
+# Build outputs
+dist/
+apps/pwa/dist/
+
+# Lockfiles
+pnpm-lock.yaml
+package-lock.json
+yarn.lock
+
+# Secrets, env & keys
+.env
+.env.*
+.dev.vars
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+
+# Graphify local outputs & logs
+graphify-out/
+graphify-queries.log

@@ -1,0 +1,41 @@
+name: Update Graphify Data
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: graphify-data
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  graphify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install graphifyy (code-only AST + SQL)
+        run: pip install --no-cache-dir "graphifyy[sql]==0.9.136"
+      - name: Rebuild code graph
+        run: graphify update . --force
+      - name: Publish graph.json and GRAPH_REPORT.md to graphify-data
+        run: |
+          STAGE="$(mktemp -d)"
+          cp graphify-out/graph.json graphify-out/GRAPH_REPORT.md "$STAGE/"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+          git checkout --orphan graphify-data
+          git rm -rf --quiet .
+          rm -rf graphify-out
+          cp "$STAGE/graph.json" "$STAGE/GRAPH_REPORT.md" .
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add graph.json GRAPH_REPORT.md
+          git commit -m "chore(graphify): update code graph for ${SHORT_SHA}"
+          git push --force origin graphify-data
