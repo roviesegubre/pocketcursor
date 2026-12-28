@@ -243,8 +243,8 @@ export async function runNightlySweep(
     try {
       const minted = await mintReadOnlyRepoToken(env, owner, repo);
       const client = new RestGitHubClient(minted.token);
-      // shortcut: caps at 10 open PRs per repo; paginate if repos exceed 10 active PRs.
-      const prs = await client.listOpenPullRequests(owner, repo, 10);
+      // shortcut: single-page cap of 30 open PRs per repo; paginate if repos exceed 30 active PRs.
+      const prs = await client.listOpenPullRequests(owner, repo, 30);
       for (const pr of prs) {
         openPrs.push({ repo: fullName, ...pr });
       }

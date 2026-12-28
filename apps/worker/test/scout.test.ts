@@ -11,12 +11,14 @@ describe("Workers AI read-only scout", () => {
     expect(isQuotaOrRateLimitError(new Error("SyntaxError: unexpected token"))).toBe(false);
   });
 
-  it("runs Workers AI inference on inline context and returns a concise summary", async () => {
+  it("runs Workers AI inference on inline context with <200-word file:line and untrusted-data framing", async () => {
     const db = createMockBusDb();
+    let capturedMessages: Array<{ role: string; content: string }> = [];
     const env = {
       COCKPIT_DB: db,
       AI: {
-        async run() {
+        async run(_model: string, payload: { messages: Array<{ role: string; content: string }> }) {
+          capturedMessages = payload.messages;
           return { response: "Root cause: missing CORS header on /mcp." };
         },
       },
@@ -30,6 +32,11 @@ describe("Workers AI read-only scout", () => {
     expect(result.mode).toBe("workers_ai");
     expect(result.summary).toContain("missing CORS header");
     expect(result.sourcesRead).toEqual(["inline_context"]);
+    expect(capturedMessages[0]?.content).toContain("under 200 words");
+    expect(capturedMessages[0]?.content).toContain("file:line");
+    expect(capturedMessages[0]?.content).toContain("<untrusted_repo_data>");
+    expect(capturedMessages[1]?.content).toContain("<untrusted_repo_data>");
+    expect(capturedMessages[1]?.content).toContain("</untrusted_repo_data>");
   });
 
   it("gracefully falls back to the D1 Agent Bus queue when Workers AI hits 429", async () => {

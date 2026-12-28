@@ -215,7 +215,7 @@ export class RestGitHubClient implements GitHubWriteClient {
   async listOpenPullRequests(
     owner: string,
     repo: string,
-    limit = 10,
+    limit = 30,
   ): Promise<Array<{ number: number; title: string; draft: boolean; headRef: string; htmlUrl: string; checks: string }>> {
     const pulls = await this.request<
       Array<{
@@ -225,7 +225,7 @@ export class RestGitHubClient implements GitHubWriteClient {
         html_url: string;
         head: { ref: string; sha: string };
       }>
-    >(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&per_page=${Math.min(limit, 20)}`);
+    >(`/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls?state=open&per_page=${Math.min(limit, 30)}`);
     const results = [];
     for (const pr of pulls.slice(0, limit)) {
       const checksRes = await this.request<{
