@@ -1912,7 +1912,8 @@ export async function maybeSendBusWakePing(
     return { sent: false, reason };
   }
   const db = options?.db ?? env.COCKPIT_DB;
-  if (db && !options?.force) {
+  const isWrapupExempt = WRAPUP_EXEMPT_ADDRESSES.has(normalizeAddress(posted.toAddress));
+  if (db && !options?.force && !isWrapupExempt) {
     try {
       const cooldown = await getAgentWakeCooldown(db, posted.toAddress, options?.nowMs);
       if (cooldown.inCooldown) {

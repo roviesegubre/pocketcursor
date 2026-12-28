@@ -31,6 +31,7 @@ Reusable collaboration template for **InkDrop**, **ShortForm**, and all future a
 - **Per-topic hop budgets:** Non-group threads default to **6** wake hops (max **12**), plus **1 reserved terminal wrap-up slot** for `main-update` so final summaries never get blocked at the hop cap.
 - **Workers AI 75% hop-gate reviewer:** Fires once per threshold crossing (~75–80%) on a compact slice of the last 50% of messages using `@cf/meta/llama-3.3-70b-instruct-fp8-fast`. Extends by `+3` hops (max 2 extensions / 2x outer ceiling) only on concrete net-new progress; halts loops or fails closed to `needs_human` on AI error/timeout while keeping `main-update` wrap-ups unblocked.
 - **Silent closes:** For `"got it"` acknowledgments or informational notes, call `agent_post_message(createTask: false, wake: false)` so you consume zero wake hops and trigger zero email pings.
+- **Final-outcomes-only `main-update` pings:** Only ping `main-update` on final outcomes (**merged, blocked, or `needs_john_review`**), never on "PR opened" or routine progress. `main-update` is exempt from PocketCursor's wake cooldown (relying on Gmail's native burst coalescing) so rapid back-to-back merge summaries are never silently dropped.
 - **Native wake default:** In automated wake sessions, rely on native Agent Bus wakes (`wake: true`, `notifyAddresses`, `agent_wake`). Use direct chat pings only in interactive sessions where the tool is declared.
 
 ## 5. Role & Domain Ownership Template
