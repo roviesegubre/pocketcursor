@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install graphifyy (code-only AST + SQL)
-        run: pip install --no-cache-dir "graphifyy[sql]"
+        run: pip install --no-cache-dir "graphifyy[sql]==0.9.136"
       - name: Rebuild code graph
         run: graphify update . --force
       - name: Publish graph.json and GRAPH_REPORT.md to graphify-data
