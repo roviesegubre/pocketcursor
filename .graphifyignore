@@ -13,6 +13,19 @@ pnpm-lock.yaml
 package-lock.json
 yarn.lock
 
+# Tests
+**/*.test.ts
+**/*.test.tsx
+vitest.config.ts
+
+# Tooling, build & CI configs
+tsconfig.json
+.oxlintrc.json
+package.json
+pnpm-workspace.yaml
+*.yml
+*.yaml
+
 # Secrets, env & keys
 .env
 .env.*
