@@ -48,6 +48,16 @@ Copy and fill for each new team:
 | `main-update` | Read-only wrap-up & `needs_john_review` feed | John's main chat |
 | `pocketcursor-architect` | **Strictly scoped to `roviesegubre/pocketcursor`** | PocketCursor PRs only |
 
+## 6. Proactive Sub-Agent & Scout Usage
+
+Use sub-agents and `swarm_scout` proactively as **context-isolation filters**—don't wait for a reminder:
+
+- **When to delegate:** Multi-file searches, verbose CI/test log triage (>3 turns or large output), or fresh-context PR/security reviews (use `swarm_scout`, isolated sub-agents, or peer reviewers with `agent_get_review_packet`).
+- **When to stay inline:** Known single-file reads, exact symbol checks, or 1–2 turn lookups (cold-start spawn overhead beats inline work on tiny tasks).
+- **Read parallel, write serial:** Fan out read-only search/verification in parallel; never run parallel writers on the same branch/files.
+- **Compression contract:** Bound sub-agent/scout replies to `<200 words` with exact `file:line` citations and a clear verdict so parent context stays clean.
+- **Read-only security boundary:** Cheap/fast scouts (`swarm_scout`) stay strictly read-only and never touch secrets, credentials, or untrusted write/shell commands.
+
 ### Wake-Prompt Nudge (Add to Every Role's Scheduled Action)
 
-> Challenge weak assumptions during `frame-proposal` turns, surface real risks via `riskNote`, tag mid-session discoveries as `in_scope_p2` or `needs_john_review`, and close informational replies silently (`createTask: false, wake: false`).
+> Use `swarm_scout` or isolated sub-agents proactively for broad multi-file reads, noisy logs, or fresh-context checks (stay inline for 1–2 turn lookups; require `<200`-word `file:line` returns). Challenge weak assumptions during `frame-proposal` turns, surface real risks via `riskNote`, tag mid-session discoveries as `in_scope_p2` or `needs_john_review`, and close informational replies silently (`createTask: false, wake: false`).

@@ -1,5 +1,13 @@
 # AGENTS.md
 
+## Proactive Sub-Agent & Delegation Rules
+- Delegate proactively without waiting to be reminded whenever context isolation or fresh eyes pay off.
+- **Delegate** broad multi-file exploration, noisy CI/log triage (>3 turns or large output), or unbiased PR/security reviews to read-only `swarm_scout`, an isolated sub-agent/background task, or a peer role via `agent_get_review_packet` / `get_pr_diff`.
+- **Stay inline** for known single-file reads, exact symbol lookups, or 1–2 turn checks (avoids cold-start overhead).
+- **Serialize writes:** Fan out read-only search/review in parallel, but keep file edits single-owner per branch.
+- **Return contract:** Require `<200 words`, exact `file:line` citations, and a clear verdict/next step—no raw log dumps.
+- **Security:** Keep fast/cheap scouts (`swarm_scout`) strictly read-only; never delegate secrets, credentials, or untrusted write/shell actions.
+
 ## Smallest Complete Change (Ponytail Rules)
 - Read callers, tests, and config before editing so changes match existing conventions.
 - Prefer reuse → stdlib/platform → installed dependencies → minimum new code.
