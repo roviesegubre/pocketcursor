@@ -1,4 +1,9 @@
 import type { Env } from "./env";
+import {
+  evaluateWorkersAiHopGate,
+  loadHopGateState,
+  type HopGateDecision,
+} from "./hop-gate";
 
 export type WakeMode = "manual" | "email" | "poll";
 export type AgentTaskStatus =
@@ -415,6 +420,7 @@ export interface PostMessageResult {
   maxHops: number;
   hopLimitReached: boolean;
   wrapupExempt?: boolean;
+  hopGate?: HopGateDecision;
   hopWarning?: string | null;
   isWake: boolean;
   waveId?: string | null;
@@ -501,6 +507,7 @@ export async function postAgentMessage(
     prNumber?: number;
     commitSha?: string;
   },
+  env?: Env,
 ): Promise<PostMessageResult> {
   const fromAddress = normalizeAddress(input.fromAddress);
   const toAddress = normalizeAddress(input.toAddress);
@@ -533,9 +540,10 @@ export async function postAgentMessage(
     }
   }
 
-  const maxHops = isGroupThread
+  const baseMaxHops = isGroupThread
     ? clampGroupMaxHops(input.maxHops ?? groupMaxHops ?? undefined)
     : clampMaxHops(input.maxHops, HARD_MAX_HOPS);
+  const hardCeilingCap = isGroupThread ? GROUP_HARD_MAX_HOPS : HARD_MAX_HOPS * 2;
 
   let hopCount: number;
   if (typeof input.hopCountOverride === "number" && Number.isFinite(input.hopCountOverride)) {
@@ -548,15 +556,45 @@ export async function postAgentMessage(
       .bind(threadId)
       .first<{ max_hop: number | null }>();
     const prevWakeHop = prev?.max_hop ?? 0;
-    // Silent replies (wake: false) cannot trigger ping-pong loops, so they do not consume wake hops.
     hopCount = requestedWake ? prevWakeHop + 1 : prevWakeHop;
+  }
+
+  let maxHops = baseMaxHops;
+  let hopGate: HopGateDecision | undefined;
+  let hopGateHalted = false;
+  if (requestedWake && !WRAPUP_EXEMPT_ADDRESSES.has(toAddress) && env) {
+    const decision = await evaluateWorkersAiHopGate({
+      db,
+      env,
+      threadId,
+      hopCount,
+      baseMaxHops,
+      hardCeilingCap,
+      latestMessage: {
+        from_address: fromAddress,
+        to_address: toAddress,
+        body,
+        hop_count: hopCount,
+      },
+    });
+    maxHops = decision.effectiveMaxHops;
+    if (decision.evaluated) {
+      hopGate = decision;
+      if (decision.verdict === "halt_loop" || decision.verdict === "needs_human") {
+        hopGateHalted = true;
+      }
+    }
+  } else if (env?.OAUTH_KV) {
+    const existingState = await loadHopGateState(env.OAUTH_KV, threadId, baseMaxHops);
+    maxHops = Math.min(existingState.effectiveMaxHops, hardCeilingCap);
   }
 
   const wrapupExempt =
     requestedWake &&
     hopCount === maxHops + 1 &&
     WRAPUP_EXEMPT_ADDRESSES.has(toAddress);
-  const hopLimitReached = requestedWake && hopCount > maxHops && !wrapupExempt;
+  const hopLimitReached =
+    hopGateHalted || (requestedWake && hopCount > maxHops && !wrapupExempt);
   const hopWarning = requestedWake ? computeHopWarning(hopCount, maxHops) : null;
   const requiresReview = input.requiresReview ? 1 : 0;
   const taskId = createTask ? `task-${crypto.randomUUID().slice(0, 8)}` : null;
@@ -678,6 +716,7 @@ export async function postAgentMessage(
     maxHops,
     hopLimitReached,
     ...(wrapupExempt ? { wrapupExempt: true } : {}),
+    ...(hopGate ? { hopGate } : {}),
     hopWarning,
     isWake: requestedWake,
     waveId,

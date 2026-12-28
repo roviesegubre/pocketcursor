@@ -203,7 +203,7 @@ const REST_API_HANDLER: Required<Pick<ExportedHandler<Env>, "fetch">> = {
           branch: body.branch,
           prNumber: body.prNumber,
           commitSha: body.commitSha,
-        });
+        }, env);
         const wake = await maybeSendBusWakePing(env, posted);
         if (env.LIVE_HUB) {
           const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName("global"));

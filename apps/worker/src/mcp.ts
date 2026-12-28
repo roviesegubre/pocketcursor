@@ -433,7 +433,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
     },
     async (args) => {
       const db = requireBusDb(env);
-      const posted = await postAgentMessage(db, args);
+      const posted = await postAgentMessage(db, args, env);
       const wake = await maybeSendBusWakePing(env, posted);
       return toPlainTextResult(JSON.stringify({ ...posted, wake }, null, 2));
     },
