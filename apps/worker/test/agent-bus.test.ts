@@ -2323,4 +2323,279 @@ describe("hybrid doorbell dynamic conversation_id", () => {
     expect(secondPeer.wakeDeferred).toBe(true);
     expect(webhookCalls).toBe(3);
   });
+
+  it("schedules LIVE_HUB one-shot wake alarm on wake_cooldown_deferred", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder",
+      wakeMode: "email",
+      wakeCooldownSec: 180,
+    });
+
+    const scheduledPayloads: Array<{ wakeAtMs: number }> = [];
+    const fakeLiveHub = {
+      idFromName: (name: string) => name,
+      get: () => ({
+        fetch: async (_url: string, init?: RequestInit) => {
+          const raw = typeof init?.body === "string" ? init.body : "{}";
+          scheduledPayloads.push(JSON.parse(raw) as { wakeAtMs: number });
+          return Response.json({ scheduled: true });
+        },
+      }),
+    };
+
+    const fakeEnv = {
+      BUS_WAKE_WEBHOOK_URL: "https://example.test/wake",
+      BUS_WAKE_WEBHOOK_SECRET: "secret",
+      LIVE_HUB: fakeLiveHub,
+    } as unknown as Env;
+
+    const mockFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    const posted = {
+      threadId: "thread-do-alarm",
+      taskId: "task-alarm-1",
+      fromAddress: "inkdrop-lead",
+      toAddress: "inkdrop-builder",
+      hopCount: 1,
+      maxHops: 6,
+      hopLimitReached: false,
+      hopWarning: null,
+      isWake: true,
+      waveId: null,
+      shouldWake: true,
+      triggerTag: "[PC-BUS] to:inkdrop-builder",
+      taskStatus: "pending" as const,
+    };
+
+    const first = await maybeSendBusWakePing(fakeEnv, posted, mockFetch, { db });
+    expect(first.sent).toBe(true);
+    expect(scheduledPayloads).toHaveLength(0);
+
+    const second = await maybeSendBusWakePing(fakeEnv, posted, mockFetch, { db });
+    expect(second.sent).toBe(false);
+    expect(second.reason).toBe("wake_cooldown_deferred");
+    expect(scheduledPayloads).toHaveLength(1);
+    expect(scheduledPayloads[0]!.wakeAtMs).toBe(Date.parse(second.nextEligibleWakeAt!));
+  });
+
+  it("coalesces pending_review deferred wakes across multiple deferred tasks for the same reviewer", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, {
+      address: "inkdrop-lead",
+      description: "Lead reviewer",
+      wakeMode: "email",
+      wakeCooldownSec: 180,
+    });
+    await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder",
+      wakeMode: "email",
+      wakeCooldownSec: 180,
+    });
+
+    const rev1 = await postAgentMessage(db, {
+      fromAddress: "inkdrop-lead",
+      toAddress: "inkdrop-builder",
+      threadId: "thread-coalesce",
+      title: "Task 1",
+      body: "Build 1",
+      createTask: true,
+      requiresReview: true,
+      wake: false,
+    });
+    const rev2 = await postAgentMessage(db, {
+      fromAddress: "inkdrop-lead",
+      toAddress: "inkdrop-builder",
+      threadId: "thread-coalesce",
+      title: "Task 2",
+      body: "Build 2",
+      createTask: true,
+      requiresReview: true,
+      wake: false,
+    });
+
+    const fakeEnv = {
+      BUS_WAKE_WEBHOOK_URL: "https://example.test/wake",
+      BUS_WAKE_WEBHOOK_SECRET: "secret",
+    } as unknown as Env;
+
+    let webhookCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      webhookCalls += 1;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    // First completion wakes inkdrop-lead (putting it into cooldown); second gets deferred.
+    const c1 = await completeAgentTask(
+      db,
+      { taskId: rev1.taskId!, resultSummary: "Ready 1", status: "done", wake: true },
+      fakeEnv,
+      mockFetch,
+    );
+    const c2 = await completeAgentTask(
+      db,
+      { taskId: rev2.taskId!, resultSummary: "Ready 2", status: "done", wake: true },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(c1.status).toBe("pending_review");
+    expect(c2.status).toBe("pending_review");
+    expect(webhookCalls).toBe(1);
+    expect(c2.notified[0]!.wake.reason).toBe("wake_cooldown_deferred");
+
+    // Mark both deferred to verify coalescing clears ALL pending_review rows for inkdrop-lead
+    await db.prepare("UPDATE agent_tasks SET wake_deferred = 1, updated_at = datetime('now') WHERE id = ?").bind(rev1.taskId!).run();
+    await db.prepare("UPDATE agent_tasks SET wake_deferred = 1, updated_at = datetime('now') WHERE id = ?").bind(rev2.taskId!).run();
+
+    const afterCooldownMs = Date.now() + 185_000;
+    const res = await runAgentBusMaintenance(db, fakeEnv, mockFetch, afterCooldownMs);
+    expect(webhookCalls).toBe(2);
+    expect(res.deferredWakesSent).toHaveLength(1);
+    expect(res.deferredWakesSent[0]!.toAddress).toBe("inkdrop-lead");
+
+    const remaining = await db
+      .prepare("SELECT * FROM agent_tasks WHERE status = 'pending_review' AND wake_deferred = 1 ORDER BY created_at ASC")
+      .all<AgentTaskRow>();
+    expect(remaining.results).toHaveLength(0);
+  });
+
+  it("returns directWakeHints for all notifyAddresses recipients in completeAgentTask", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder",
+      wakeMode: "email",
+      conversationId: "c_builder123",
+    });
+    await registerAgent(db, {
+      address: "inkdrop-qa-ops",
+      description: "QA",
+      wakeMode: "email",
+      conversationId: "c_qaops456",
+    });
+    await registerAgent(db, {
+      address: "inkdrop-lead",
+      description: "Lead",
+      wakeMode: "email",
+      conversationId: "c_lead789",
+    });
+
+    const posted = await postAgentMessage(db, {
+      fromAddress: "inkdrop-lead",
+      toAddress: "inkdrop-builder",
+      threadId: "thread-multi-hints",
+      title: "Build feature",
+      body: "Implement it",
+      createTask: true,
+      wake: false,
+    });
+
+    const completed = await completeAgentTask(db, {
+      taskId: posted.taskId!,
+      resultSummary: "Done",
+      status: "done",
+      notifyAddresses: ["inkdrop-qa-ops", "inkdrop-lead"],
+      wake: false,
+    });
+
+    expect(completed.targetConversationId).toBe("c_qaops456");
+    expect(completed.directWakeHint).toContain("c_qaops456");
+    expect(completed.directWakeHints).toHaveLength(2);
+    expect(completed.directWakeHints?.map((h) => h.toAddress)).toEqual([
+      "inkdrop-qa-ops",
+      "inkdrop-lead",
+    ]);
+    expect(completed.directWakeHints?.map((h) => h.targetConversationId)).toEqual([
+      "c_qaops456",
+      "c_lead789",
+    ]);
+  });
+
+  it("bypasses per-role cooldown when priority is urgent while still respecting shouldWake and maxHops", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, {
+      address: "inkdrop-builder",
+      description: "Builder",
+      wakeMode: "email",
+      wakeCooldownSec: 180,
+    });
+
+    let webhookCalls = 0;
+    const mockFetch: typeof fetch = async () => {
+      webhookCalls += 1;
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const fakeEnv = {
+      BUS_WAKE_WEBHOOK_URL: "https://example.test/wake",
+      BUS_WAKE_WEBHOOK_SECRET: "secret",
+    } as unknown as Env;
+
+    const nowMs = Date.parse("2026-12-28T03:00:00.000Z");
+    const basePosted = {
+      threadId: "thread-urgent",
+      taskId: "task-urgent-1",
+      fromAddress: "inkdrop-lead",
+      toAddress: "inkdrop-builder",
+      hopCount: 1,
+      maxHops: 6,
+      hopLimitReached: false,
+      hopWarning: null,
+      isWake: true,
+      waveId: null,
+      shouldWake: true,
+      triggerTag: "[PC-BUS] to:inkdrop-builder",
+      taskStatus: "pending" as const,
+    };
+
+    const first = await maybeSendBusWakePing(fakeEnv, basePosted, mockFetch, { db, nowMs });
+    expect(first.sent).toBe(true);
+
+    // Normal priority inside cooldown is deferred
+    const deferred = await maybeSendBusWakePing(fakeEnv, basePosted, mockFetch, {
+      db,
+      nowMs: nowMs + 10_000,
+      priority: "normal",
+    });
+    expect(deferred.sent).toBe(false);
+    expect(deferred.reason).toBe("wake_cooldown_deferred");
+
+    // Urgent priority via wakeAgentRoles bypasses cooldown without force=true
+    const urgent = await wakeAgentRoles(
+      db,
+      fakeEnv,
+      {
+        toAddresses: ["inkdrop-builder"],
+        threadId: "thread-urgent",
+        taskId: "task-urgent-1",
+        reason: "critical_hotfix",
+        priority: "urgent",
+      },
+      mockFetch,
+    );
+    expect(urgent.results[0]!.wake.sent).toBe(true);
+    expect(webhookCalls).toBe(2);
+
+    // Urgent still respects shouldWake=false and hopLimitReached=true
+    const blockedHop = await maybeSendBusWakePing(
+      fakeEnv,
+      { ...basePosted, shouldWake: false, hopLimitReached: true },
+      mockFetch,
+      { db, nowMs: nowMs + 20_000, priority: "urgent" },
+    );
+    expect(blockedHop.sent).toBe(false);
+    expect(blockedHop.reason).toBe("hop_limit_reached");
+    expect(webhookCalls).toBe(2);
+  });
 });

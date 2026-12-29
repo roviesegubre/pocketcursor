@@ -406,9 +406,17 @@ export async function listAgentDirectory(db: D1Database): Promise<AgentDirectory
   return res.results;
 }
 
+export type WakePriority = "normal" | "urgent";
+
 export interface DirectWakeHintResult {
   targetConversationId: string | null;
   directWakeHint: string | null;
+}
+
+export interface DirectWakeHintEntry {
+  toAddress: string;
+  targetConversationId: string;
+  directWakeHint: string;
 }
 
 export interface PostMessageResult {
@@ -1113,6 +1121,7 @@ export async function wakeAgentRoles(
     taskId?: string | null;
     reason?: string;
     force?: boolean;
+    priority?: WakePriority;
   },
   fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
 ): Promise<{
@@ -1173,7 +1182,7 @@ export async function wakeAgentRoles(
         taskStatus,
       },
       fetchImpl,
-      { db, force: input.force },
+      { db, force: input.force, priority: input.priority },
     );
     results.push({ toAddress, reason, wake });
   }
@@ -1201,6 +1210,7 @@ export async function completeAgentTask(
     notified: NotificationWakeResult[];
     targetConversationId?: string | null;
     directWakeHint?: string | null;
+    directWakeHints?: DirectWakeHintEntry[];
   }
 > {
   const requestedStatus = input.status ?? "done";
@@ -1320,14 +1330,38 @@ export async function completeAgentTask(
     }
   }
 
-  const directTarget =
-    notified[0]?.toAddress ??
-    (row.from_address !== row.to_address && row.from_address !== "human"
-      ? row.from_address
-      : null);
-  const directHint = directTarget
-    ? await buildDirectWakeHint(db, directTarget, row.thread_id, row.id)
-    : { targetConversationId: null, directWakeHint: null };
+  const directTargets = new Set<string>();
+  for (const n of notified) {
+    if (n.toAddress && n.toAddress !== "human" && n.toAddress !== row.to_address) {
+      directTargets.add(n.toAddress);
+    }
+  }
+  for (const rawAddr of input.notifyAddresses ?? []) {
+    const addr = normalizeAddress(rawAddr);
+    if (addr !== "human" && addr !== row.to_address) {
+      directTargets.add(addr);
+    }
+  }
+  if (
+    directTargets.size === 0 &&
+    row.from_address !== row.to_address &&
+    row.from_address !== "human"
+  ) {
+    directTargets.add(row.from_address);
+  }
+
+  const directWakeHints: DirectWakeHintEntry[] = [];
+  for (const addr of directTargets) {
+    const hint = await buildDirectWakeHint(db, addr, row.thread_id, row.id);
+    if (hint.targetConversationId && hint.directWakeHint) {
+      directWakeHints.push({
+        toAddress: addr,
+        targetConversationId: hint.targetConversationId,
+        directWakeHint: hint.directWakeHint,
+      });
+    }
+  }
+  const firstHint = directWakeHints[0];
 
   return {
     ...row,
@@ -1335,7 +1369,13 @@ export async function completeAgentTask(
     unblockedDependents,
     waveCompleted,
     notified,
-    ...(directHint.targetConversationId ? directHint : {}),
+    ...(firstHint
+      ? {
+          targetConversationId: firstHint.targetConversationId,
+          directWakeHint: firstHint.directWakeHint,
+          directWakeHints,
+        }
+      : {}),
   };
 }
 
@@ -1897,11 +1937,30 @@ export async function readAgentThread(
   );
 }
 
+async function scheduleDeferredWakeAlarm(
+  env: Env,
+  nextEligibleWakeAt: string | null | undefined,
+): Promise<void> {
+  if (!env.LIVE_HUB || !nextEligibleWakeAt) return;
+  const wakeAtMs = Date.parse(nextEligibleWakeAt);
+  if (!Number.isFinite(wakeAtMs)) return;
+  try {
+    const stub = env.LIVE_HUB.get(env.LIVE_HUB.idFromName("global"));
+    await stub.fetch("https://live-hub.internal/schedule-wake", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ wakeAtMs }),
+    });
+  } catch {
+    // 5-min cron trigger remains as safety net if DO alarm scheduling fails.
+  }
+}
+
 export async function maybeSendBusWakePing(
   env: Env,
   posted: PostMessageResult,
   fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
-  options?: { db?: D1Database; force?: boolean; nowMs?: number },
+  options?: { db?: D1Database; force?: boolean; priority?: WakePriority; nowMs?: number },
 ): Promise<WakePingResult> {
   if (!posted.shouldWake) {
     const reason = posted.hopLimitReached
@@ -1913,7 +1972,8 @@ export async function maybeSendBusWakePing(
   }
   const db = options?.db ?? env.COCKPIT_DB;
   const isWrapupExempt = WRAPUP_EXEMPT_ADDRESSES.has(normalizeAddress(posted.toAddress));
-  if (db && !options?.force && !isWrapupExempt) {
+  const bypassCooldown = Boolean(options?.force || options?.priority === "urgent" || isWrapupExempt);
+  if (db && !bypassCooldown) {
     try {
       const cooldown = await getAgentWakeCooldown(db, posted.toAddress, options?.nowMs);
       if (cooldown.inCooldown) {
@@ -1927,6 +1987,7 @@ export async function maybeSendBusWakePing(
             // Ignore before migration 0007.
           }
         }
+        await scheduleDeferredWakeAlarm(env, cooldown.nextEligibleWakeAt);
         return {
           sent: false,
           reason: "wake_cooldown_deferred",
@@ -3099,15 +3160,23 @@ export async function runAgentBusMaintenance(
       )
       .all<AgentTaskRow>();
 
-    const seenReviewers = new Set<string>();
+    const tasksByReviewer = new Map<string, AgentTaskRow[]>();
     for (const task of deferredReviewRes.results) {
       const target = await resolveAutoNotifyTarget(db, task);
-      if (!target || seenReviewers.has(target)) continue;
-      seenReviewers.add(target);
+      if (!target) continue;
+      const list = tasksByReviewer.get(target);
+      if (list) {
+        list.push(task);
+      } else {
+        tasksByReviewer.set(target, [task]);
+      }
+    }
 
+    for (const [target, reviewerTasks] of tasksByReviewer.entries()) {
       const cooldown = await getAgentWakeCooldown(db, target, nowMs);
       if (cooldown.inCooldown) continue;
 
+      const task = reviewerTasks[0]!;
       const wake = await maybeSendBusWakePing(
         env,
         {
@@ -3130,9 +3199,15 @@ export async function runAgentBusMaintenance(
       );
 
       if (wake.sent) {
+        for (const t of reviewerTasks) {
+          await db
+            .prepare("UPDATE agent_tasks SET wake_deferred = 0 WHERE id = ?")
+            .bind(t.id)
+            .run();
+        }
         await db
-          .prepare("UPDATE agent_tasks SET wake_deferred = 0 WHERE id = ?")
-          .bind(task.id)
+          .prepare("UPDATE agent_tasks SET wake_deferred = 0 WHERE to_address = ? AND status = 'pending'")
+          .bind(target)
           .run();
         deferredWakesSent.push({ taskId: task.id, toAddress: target, wake });
       }
