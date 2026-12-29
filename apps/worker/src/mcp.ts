@@ -728,7 +728,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
 
   server.tool(
     "agent_wake",
-    "Send a wake ping to any one or more registered agent roles on a thread (and optional taskId) without creating duplicate tasks. Respects per-role wake cooldown unless force=true.",
+    "Send a wake ping to any one or more registered agent roles on a thread (and optional taskId) without creating duplicate tasks. Respects per-role wake cooldown unless force=true or priority='urgent' (still respects shouldWake and maxHops).",
     {
       toAddresses: z.array(z.string().min(2).max(40)).min(1),
       threadId: z.string().min(1),
@@ -736,6 +736,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       fromAddress: z.string().min(2).max(40).optional(),
       reason: z.string().min(1).optional(),
       force: z.boolean().optional(),
+      priority: z.enum(["normal", "urgent"]).optional(),
     },
     async (args) => {
       const db = requireBusDb(env);
