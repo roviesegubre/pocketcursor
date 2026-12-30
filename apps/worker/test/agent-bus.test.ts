@@ -2840,3 +2840,111 @@ describe("worker-side milestone escalations & stalled-wake alerts", () => {
     expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
   });
 });
+
+describe("orchestrator escalation auto-pings to main-update", () => {
+  it("auto-pings main-update on postAgentMessage, completeAgentTask, and reviewAgentTask abstain carrying escalation markers while honoring wake:false", async () => {
+    const db = createMockBusDb();
+    const sent: Array<{ to: string; from: string; taskId: string | null }> = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const payload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        to: string;
+        from: string;
+        taskId: string | null;
+      };
+      sent.push(payload);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const fakeEnv = {
+      COCKPIT_DB: db,
+      BUS_WAKE_WEBHOOK_URL: "https://script.example.com/exec",
+    } as unknown as Env;
+
+    // 1. postAgentMessage with missing_connector / needs_orchestrator auto-pings main-update
+    await postAgentMessage(
+      db,
+      {
+        fromAddress: "builder",
+        toAddress: "qa",
+        threadId: "t-orch-post",
+        body: "Hitting missing_connector on MCP; needs_orchestrator to unblock.",
+        createTask: true,
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
+
+    // wake: false suppresses main-update auto-ping even with marker
+    sent.length = 0;
+    await postAgentMessage(
+      db,
+      {
+        fromAddress: "builder",
+        toAddress: "qa",
+        threadId: "t-orch-silent",
+        body: "[blocked] Passive sync note only.",
+        createTask: false,
+        wake: false,
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent).toHaveLength(0);
+
+    // 2. completeAgentTask with resultJson.needsOrchestrator or [blocked] summary auto-pings main-update
+    const comp = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "builder",
+      threadId: "t-orch-comp",
+      body: "Check deploy permissions",
+      createTask: true,
+    });
+    await claimAgentTask(db, { claimedBy: "builder", taskId: comp.taskId! });
+    sent.length = 0;
+    await completeAgentTask(
+      db,
+      {
+        taskId: comp.taskId!,
+        resultSummary: "[blocked] Need cross-role unblock from QA",
+        resultJson: { needsOrchestrator: true },
+        status: "done",
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
+
+    // 3. reviewAgentTask abstain carrying missing_connector auto-pings main-update
+    const rev = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "builder",
+      threadId: "t-orch-rev",
+      body: "Review PR",
+      createTask: true,
+      requiresReview: true,
+    });
+    await claimAgentTask(db, { claimedBy: "builder", taskId: rev.taskId! });
+    await completeAgentTask(
+      db,
+      { taskId: rev.taskId!, resultSummary: "Ready", wake: false },
+      fakeEnv,
+      mockFetch,
+    );
+    sent.length = 0;
+    await reviewAgentTask(
+      db,
+      {
+        taskId: rev.taskId!,
+        reviewerAddress: "lead",
+        verdict: "abstain",
+        notes: "Cannot verify due to missing_connector in this chat.",
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
+  });
+});

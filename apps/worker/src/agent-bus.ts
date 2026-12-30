@@ -518,6 +518,7 @@ export async function postAgentMessage(
     commitSha?: string;
   },
   env?: Env,
+  fetchImpl: typeof fetch = (...args) => globalThis.fetch(...args),
 ): Promise<PostMessageResult> {
   const fromAddress = normalizeAddress(input.fromAddress);
   const toAddress = normalizeAddress(input.toAddress);
@@ -716,6 +717,35 @@ export async function postAgentMessage(
     !hopLimitReached && taskStatus !== "blocked"
       ? await buildDirectWakeHint(db, toAddress, threadId, taskId)
       : { targetConversationId: null, directWakeHint: null };
+
+  if (
+    requestedWake &&
+    env &&
+    fromAddress !== "main-update" &&
+    toAddress !== "main-update" &&
+    isOrchestratorEscalationText(rawBody)
+  ) {
+    await maybeSendBusWakePing(
+      env,
+      {
+        threadId,
+        taskId,
+        fromAddress,
+        toAddress: "main-update",
+        hopCount,
+        maxHops,
+        hopLimitReached: false,
+        hopWarning: null,
+        isWake: true,
+        waveId,
+        shouldWake: true,
+        triggerTag: buildTriggerTag("main-update"),
+        taskStatus,
+      },
+      fetchImpl,
+      { db },
+    );
+  }
 
   return {
     threadId,
@@ -1192,9 +1222,25 @@ export async function wakeAgentRoles(
   return { threadId, taskId, reason, results };
 }
 
+const ORCHESTRATOR_ESCALATION_RE =
+  /\b(?:needs_orchestrator|needs_human|missing_connector|blocked_on)\b|\[(?:blocked|needs[-_ ]help|needs[-_ ]orchestrator)\]/i;
+
+function isOrchestratorEscalationText(raw: string | null | undefined): boolean {
+  return Boolean(raw && ORCHESTRATOR_ESCALATION_RE.test(raw));
+}
+
 function isHighSignalTaskResult(raw: string | null | undefined): boolean {
   const parsed = parseJsonSafe<Record<string, unknown>>(raw);
   if (!parsed) return false;
+  if (
+    parsed.blocked === true ||
+    parsed.needsOrchestrator === true ||
+    parsed.needsHuman === true ||
+    parsed.status === "blocked" ||
+    parsed.status === "needs_human"
+  ) {
+    return true;
+  }
   const verdict = parsed.verdict;
   if (typeof verdict === "string" && verdict.trim().length > 0) return true;
   const prNumber = parsed.prNumber;
@@ -1378,6 +1424,7 @@ export async function completeAgentTask(
 
     if (
       effectiveStatus === "needs_human" ||
+      isOrchestratorEscalationText(summary) ||
       (effectiveStatus === "done" && !awaitingReview && isHighSignalTaskResult(row.result_json))
     ) {
       await maybeNotifyMainUpdate(
@@ -1385,7 +1432,9 @@ export async function completeAgentTask(
         env,
         row,
         row.to_address,
-        effectiveStatus === "needs_human" ? "needs_human_escalation" : "high_signal_completion",
+        effectiveStatus === "needs_human" || isOrchestratorEscalationText(summary)
+          ? "orchestrator_escalation"
+          : "high_signal_completion",
         notified,
         fetchImpl,
       );
@@ -1692,13 +1741,13 @@ export async function reviewAgentTask(
         );
         notified.push(...woke.results);
       }
-      if (verdict === "block") {
+      if (verdict === "block" || isOrchestratorEscalationText(baseNotes)) {
         await maybeNotifyMainUpdate(
           db,
           env,
           updated,
           reviewerAddress,
-          "review_block_escalation",
+          verdict === "block" ? "review_block_escalation" : "orchestrator_escalation",
           notified,
           fetchImpl,
         );
