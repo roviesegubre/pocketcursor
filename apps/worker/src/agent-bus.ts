@@ -723,7 +723,7 @@ export async function postAgentMessage(
     env &&
     fromAddress !== "main-update" &&
     toAddress !== "main-update" &&
-    isOrchestratorEscalationText(rawBody)
+    (shouldWake || isOrchestratorEscalationText(rawBody))
   ) {
     await maybeSendBusWakePing(
       env,
@@ -1229,26 +1229,6 @@ function isOrchestratorEscalationText(raw: string | null | undefined): boolean {
   return Boolean(raw && ORCHESTRATOR_ESCALATION_RE.test(raw));
 }
 
-function isHighSignalTaskResult(raw: string | null | undefined): boolean {
-  const parsed = parseJsonSafe<Record<string, unknown>>(raw);
-  if (!parsed) return false;
-  if (
-    parsed.blocked === true ||
-    parsed.needsOrchestrator === true ||
-    parsed.needsHuman === true ||
-    parsed.status === "blocked" ||
-    parsed.status === "needs_human"
-  ) {
-    return true;
-  }
-  const verdict = parsed.verdict;
-  if (typeof verdict === "string" && verdict.trim().length > 0) return true;
-  const prNumber = parsed.prNumber;
-  if (typeof prNumber === "number" && Number.isFinite(prNumber) && prNumber > 0) return true;
-  if (typeof prNumber === "string" && prNumber.trim().length > 0) return true;
-  return false;
-}
-
 async function maybeNotifyMainUpdate(
   db: D1Database,
   env: Env,
@@ -1422,23 +1402,19 @@ export async function completeAgentTask(
       notified.push({ toAddress, reason, wake });
     }
 
-    if (
-      effectiveStatus === "needs_human" ||
-      isOrchestratorEscalationText(summary) ||
-      (effectiveStatus === "done" && !awaitingReview && isHighSignalTaskResult(row.result_json))
-    ) {
-      await maybeNotifyMainUpdate(
-        db,
-        env,
-        row,
-        row.to_address,
-        effectiveStatus === "needs_human" || isOrchestratorEscalationText(summary)
-          ? "orchestrator_escalation"
-          : "high_signal_completion",
-        notified,
-        fetchImpl,
-      );
-    }
+    await maybeNotifyMainUpdate(
+      db,
+      env,
+      row,
+      row.to_address,
+      effectiveStatus === "needs_human" || isOrchestratorEscalationText(summary)
+        ? "orchestrator_escalation"
+        : awaitingReview
+          ? "pending_review_completion"
+          : "task_completed",
+      notified,
+      fetchImpl,
+    );
   }
 
   const directTargets = new Set<string>();
@@ -1658,13 +1634,13 @@ export async function reviewAgentTask(
         notified.push(...extra.results);
       }
     }
-    if ((input.wake ?? true) && env && isHighSignalTaskResult(updated.result_json)) {
+    if ((input.wake ?? true) && env) {
       await maybeNotifyMainUpdate(
         db,
         env,
         updated,
         reviewerAddress,
-        "high_signal_review_approved",
+        "review_approved",
         notified,
         fetchImpl,
       );
@@ -1741,17 +1717,19 @@ export async function reviewAgentTask(
         );
         notified.push(...woke.results);
       }
-      if (verdict === "block" || isOrchestratorEscalationText(baseNotes)) {
-        await maybeNotifyMainUpdate(
-          db,
-          env,
-          updated,
-          reviewerAddress,
-          verdict === "block" ? "review_block_escalation" : "orchestrator_escalation",
-          notified,
-          fetchImpl,
-        );
-      }
+      await maybeNotifyMainUpdate(
+        db,
+        env,
+        updated,
+        reviewerAddress,
+        verdict === "block"
+          ? "review_block_escalation"
+          : isOrchestratorEscalationText(baseNotes)
+            ? "orchestrator_escalation"
+            : `review_${verdict}`,
+        notified,
+        fetchImpl,
+      );
     }
 
     const approveTarget =
