@@ -465,6 +465,12 @@ export function createMockBusDb(): D1Database {
           const maxHop = threadMsgs.reduce((acc, m) => Math.max(acc, m.hop_count), 0);
           return { max_hop: threadMsgs.length > 0 ? maxHop : null } as T;
         }
+        if (normalized.startsWith("SELECT MAX(max_hops)")) {
+          const [threadId] = params as [string];
+          const threadTasks = [...tasks.values()].filter((t) => t.thread_id === threadId);
+          const maxHops = threadTasks.reduce((acc, t) => Math.max(acc, t.max_hops), 0);
+          return { max_hops: threadTasks.length > 0 ? maxHops : null } as T;
+        }
         if (normalized.startsWith("SELECT status FROM agent_tasks WHERE id = ?")) {
           const [id] = params as [string];
           const t = tasks.get(id);
@@ -2167,7 +2173,7 @@ describe("hybrid doorbell dynamic conversation_id", () => {
     expect(read.messages.some((m) => m.body.includes("...[truncated]"))).toBe(true);
   });
 
-  it("grants main-update 1 reserved terminal wrap-up hop past maxHops, then stops", async () => {
+  it("excludes main-update wrap-up wakes from incrementing hop_count while still capping peer hops", async () => {
     const db = createMockBusDb();
     await postAgentMessage(db, {
       fromAddress: "inkdrop-builder",
@@ -2176,14 +2182,32 @@ describe("hybrid doorbell dynamic conversation_id", () => {
       body: "Hop 1",
       maxHops: 2,
     });
-    await postAgentMessage(db, {
+
+    // Mid-thread main-update wake must NOT burn a worker hop
+    const midWrapup = await postAgentMessage(db, {
+      fromAddress: "inkdrop-qa-ops",
+      toAddress: "main-update",
+      threadId: "thread-admin-dashboard",
+      body: "Wave 1 milestone update",
+      createTask: false,
+      wake: true,
+    });
+    expect(midWrapup.hopCount).toBe(1);
+    expect(midWrapup.wrapupExempt).toBe(true);
+    expect(midWrapup.hopLimitReached).toBe(false);
+    expect(midWrapup.shouldWake).toBe(true);
+
+    const hop2 = await postAgentMessage(db, {
       fromAddress: "inkdrop-qa-ops",
       toAddress: "inkdrop-builder",
       threadId: "thread-admin-dashboard",
       body: "Hop 2",
       maxHops: 2,
     });
+    expect(hop2.hopCount).toBe(2);
+    expect(hop2.hopLimitReached).toBe(false);
 
+    // At maxHops, main-update wrap-up still succeeds without incrementing hopCount
     const wrapup = await postAgentMessage(db, {
       fromAddress: "inkdrop-builder",
       toAddress: "main-update",
@@ -2193,24 +2217,43 @@ describe("hybrid doorbell dynamic conversation_id", () => {
       createTask: false,
       wake: true,
     });
-    expect(wrapup.hopCount).toBe(3);
+    expect(wrapup.hopCount).toBe(2);
     expect(wrapup.wrapupExempt).toBe(true);
     expect(wrapup.hopLimitReached).toBe(false);
     expect(wrapup.shouldWake).toBe(true);
 
-    const secondWrapup = await postAgentMessage(db, {
+    // Peer wake past maxHops still halts as needs_human
+    const overflow = await postAgentMessage(db, {
       fromAddress: "inkdrop-builder",
-      toAddress: "main-update",
+      toAddress: "inkdrop-qa-ops",
       threadId: "thread-admin-dashboard",
-      body: "Duplicate wrap-up should stop",
+      body: "Peer hop 3 should halt",
       maxHops: 2,
-      createTask: false,
-      wake: true,
     });
-    expect(secondWrapup.hopCount).toBe(4);
-    expect(secondWrapup.wrapupExempt).toBeUndefined();
-    expect(secondWrapup.hopLimitReached).toBe(true);
-    expect(secondWrapup.shouldWake).toBe(false);
+    expect(overflow.hopCount).toBe(3);
+    expect(overflow.hopLimitReached).toBe(true);
+    expect(overflow.taskStatus).toBe("needs_human");
+    expect(overflow.shouldWake).toBe(false);
+  });
+
+  it("preserves the thread's highest prior max_hops when maxHops is omitted mid-thread", async () => {
+    const db = createMockBusDb();
+    const first = await postAgentMessage(db, {
+      fromAddress: "inkdrop-builder",
+      toAddress: "inkdrop-qa-ops",
+      threadId: "thread-preserve-max-hops",
+      body: "Wave 1 task with higher hop budget",
+      maxHops: 8,
+    });
+    expect(first.maxHops).toBe(8);
+
+    const omitted = await postAgentMessage(db, {
+      fromAddress: "inkdrop-qa-ops",
+      toAddress: "inkdrop-builder",
+      threadId: "thread-preserve-max-hops",
+      body: "Follow-up task omitting maxHops",
+    });
+    expect(omitted.maxHops).toBe(8);
   });
 
   it("supports frame-proposal sopTemplate and structured review riskNote/discoveryTag", async () => {
