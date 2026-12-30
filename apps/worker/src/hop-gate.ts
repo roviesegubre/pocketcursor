@@ -102,9 +102,10 @@ export function buildLastHalfSlice(messages: HopGateMessageSample[]): string {
   if (messages.length === 0) return "(no prior messages)";
   const startIdx = Math.floor(messages.length / 2);
   const tail = messages.slice(startIdx);
-  const lines: string[] = [];
+  const reversedLines: string[] = [];
   let total = 0;
-  for (const m of tail) {
+  for (let i = tail.length - 1; i >= 0; i -= 1) {
+    const m = tail[i]!;
     const cleanBody = m.body.replace(/\s+/g, " ").trim();
     const snippet =
       cleanBody.length > HOP_GATE_MAX_MSG_CHARS
@@ -114,14 +115,14 @@ export function buildLastHalfSlice(messages: HopGateMessageSample[]): string {
     if (total + line.length + 1 > HOP_GATE_MAX_SLICE_CHARS) {
       const remaining = HOP_GATE_MAX_SLICE_CHARS - total;
       if (remaining > 40) {
-        lines.push(`${line.slice(0, remaining - 14)}...[truncated]`);
+        reversedLines.push(`${line.slice(0, remaining - 14)}...[truncated]`);
       }
       break;
     }
-    lines.push(line);
+    reversedLines.push(line);
     total += line.length + 1;
   }
-  return lines.join("\n");
+  return reversedLines.reverse().join("\n");
 }
 
 function extractAiText(raw: unknown): string {
@@ -233,7 +234,10 @@ export async function evaluateWorkersAiHopGate(input: {
     "Recent thread activity (last 50%, compact):",
     sliceText,
     "",
-    "Evaluate whether this thread shows CONCRETE NET-NEW PROGRESS (e.g., new commits/PRs, CI status changes, resolved blockers, actionable QA/review handoffs) versus polite acknowledgments, repeated phrasing, or a stuck loop.",
+    "Verdict rubric:",
+    '- Choose "extend" whenever the latest message hands off concrete new work (a new PR, commit, wave/phase, CI result, resolved blocker, or actionable QA/review request), even if prior work completed cleanly with no blockers.',
+    '- Choose "halt_loop" ONLY for genuine repetition, polite thank-you/ack chatter, circular back-and-forth without new artifacts, or stalled retries with no state change.',
+    '- Choose "needs_human" ONLY when agents are explicitly blocked on a human decision, missing access/secrets, or an unresolvable conflict.',
     'Respond with STRICT JSON ONLY: {"verdict":"extend"|"halt_loop"|"needs_human","extendBy":3,"reason":"concise 1-sentence reason"}',
   ].join("\n");
 
@@ -245,7 +249,7 @@ export async function evaluateWorkersAiHopGate(input: {
           {
             role: "system",
             content:
-              "You are a strict, progress-based multi-agent loop guard. Output ONLY valid JSON with keys verdict ('extend' | 'halt_loop' | 'needs_human'), extendBy (integer 1-4 when extending), and reason (1 concise sentence). Never extend for polite acks or repeated chatter.",
+              "You are a progress-based multi-agent loop guard. Output ONLY valid JSON with keys verdict ('extend' | 'halt_loop' | 'needs_human'), extendBy (integer 1-4 when extending), and reason (1 concise sentence). Extend on new PRs, commits, waves, or actionable review handoffs; reserve halt_loop strictly for repeated chatter, circular pings, or stalled retries.",
           },
           { role: "user", content: prompt },
         ],

@@ -268,4 +268,79 @@ describe("Workers AI 75-100% hop-gate reviewer", () => {
     expect(h3.taskStatus).toBe("needs_human");
     expect(h3.shouldWake).toBe(false);
   });
+
+  it("always preserves latestMessage in buildLastHalfSlice even when earlier tail messages exceed 6000 chars", () => {
+    const longFiller = "x".repeat(580);
+    const messages = Array.from({ length: 24 }, (_, idx) => ({
+      from_address: "builder",
+      to_address: "qa",
+      body: `filler-${idx} ${longFiller}`,
+      hop_count: idx + 1,
+    }));
+    messages.push({
+      from_address: "inkdrop-builder",
+      to_address: "inkdrop-qa-ops",
+      body: "Wave 2 PR #27 ready for QA review on commit def456",
+      hop_count: 25,
+    });
+
+    const slice = buildLastHalfSlice(messages);
+    expect(slice).toContain("Wave 2 PR #27 ready for QA review on commit def456");
+    expect(slice.endsWith("Wave 2 PR #27 ready for QA review on commit def456")).toBe(true);
+  });
+
+  it("instructs Workers AI to extend on new PR/wave/review handoffs and reserve halt_loop for repetition/stalls", async () => {
+    const db = createMockBusDb();
+    const kv = createMockKv();
+    let capturedPrompt = "";
+    let capturedSystem = "";
+    const env = makeEnv(kv, async (_model, input) => {
+      const payload = input as { messages: Array<{ role: string; content: string }> };
+      capturedSystem = payload.messages[0]?.content ?? "";
+      capturedPrompt = payload.messages[1]?.content ?? "";
+      return {
+        response: JSON.stringify({
+          verdict: "extend",
+          extendBy: 3,
+          reason: "New Wave 2 PR #27 QA handoff.",
+        }),
+      };
+    });
+
+    // Thread starts at maxHops: 8; mid-thread main-update wake must NOT burn a hop; omitted maxHops stays 8
+    for (let i = 1; i <= 5; i += 1) {
+      await postAgentMessage(db, {
+        fromAddress: i % 2 === 1 ? "builder" : "qa",
+        toAddress: i % 2 === 1 ? "qa" : "builder",
+        threadId: "thread-rubric-check",
+        body: `Progress hop ${i}`,
+        ...(i === 1 ? { maxHops: 8 } : {}),
+      }, env);
+    }
+
+    const mainPing = await postAgentMessage(db, {
+      fromAddress: "qa",
+      toAddress: "main-update",
+      threadId: "thread-rubric-check",
+      body: "Wave 1 complete",
+      createTask: false,
+      wake: true,
+    }, env);
+    expect(mainPing.hopCount).toBe(5);
+    expect(mainPing.maxHops).toBe(8);
+
+    // Hop 6 crosses ceil(8 * 0.75) = 6 -> hop-gate fires with tightened rubric
+    const wave2 = await postAgentMessage(db, {
+      fromAddress: "builder",
+      toAddress: "qa",
+      threadId: "thread-rubric-check",
+      body: "Wave 2 PR #27 ready for QA",
+    }, env);
+    expect(wave2.hopCount).toBe(6);
+    expect(wave2.hopGate?.verdict).toBe("extend");
+    expect(wave2.maxHops).toBe(11);
+    expect(capturedSystem).toContain("Extend on new PRs, commits, waves, or actionable review handoffs");
+    expect(capturedPrompt).toContain('Choose "extend" whenever the latest message hands off concrete new work');
+    expect(capturedPrompt).toContain('Choose "halt_loop" ONLY for genuine repetition');
+  });
 });

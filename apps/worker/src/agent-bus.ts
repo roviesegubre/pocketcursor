@@ -551,11 +551,23 @@ export async function postAgentMessage(
     }
   }
 
+  let priorThreadMaxHops: number | undefined;
+  if (!isGroupThread && input.maxHops === undefined) {
+    const priorMax = await db
+      .prepare("SELECT MAX(max_hops) AS max_hops FROM agent_tasks WHERE thread_id = ?")
+      .bind(threadId)
+      .first<{ max_hops: number | null }>();
+    if (typeof priorMax?.max_hops === "number" && Number.isFinite(priorMax.max_hops)) {
+      priorThreadMaxHops = priorMax.max_hops;
+    }
+  }
+
   const baseMaxHops = isGroupThread
     ? clampGroupMaxHops(input.maxHops ?? groupMaxHops ?? undefined)
-    : clampMaxHops(input.maxHops, HARD_MAX_HOPS);
+    : clampMaxHops(input.maxHops ?? priorThreadMaxHops, HARD_MAX_HOPS);
   const hardCeilingCap = isGroupThread ? GROUP_HARD_MAX_HOPS : HARD_MAX_HOPS * 2;
 
+  const isWrapupRecipient = WRAPUP_EXEMPT_ADDRESSES.has(toAddress);
   let hopCount: number;
   if (typeof input.hopCountOverride === "number" && Number.isFinite(input.hopCountOverride)) {
     hopCount = Math.max(0, Math.floor(input.hopCountOverride));
@@ -567,13 +579,13 @@ export async function postAgentMessage(
       .bind(threadId)
       .first<{ max_hop: number | null }>();
     const prevWakeHop = prev?.max_hop ?? 0;
-    hopCount = requestedWake ? prevWakeHop + 1 : prevWakeHop;
+    hopCount = requestedWake && !isWrapupRecipient ? prevWakeHop + 1 : prevWakeHop;
   }
 
   let maxHops = baseMaxHops;
   let hopGate: HopGateDecision | undefined;
   let hopGateHalted = false;
-  if (requestedWake && !WRAPUP_EXEMPT_ADDRESSES.has(toAddress) && env) {
+  if (requestedWake && !isWrapupRecipient && env) {
     const decision = await evaluateWorkersAiHopGate({
       db,
       env,
@@ -602,8 +614,8 @@ export async function postAgentMessage(
 
   const wrapupExempt =
     requestedWake &&
-    hopCount === maxHops + 1 &&
-    WRAPUP_EXEMPT_ADDRESSES.has(toAddress);
+    isWrapupRecipient &&
+    hopCount <= maxHops + 1;
   const hopLimitReached =
     hopGateHalted || (requestedWake && hopCount > maxHops && !wrapupExempt);
   const hopWarning = requestedWake ? computeHopWarning(hopCount, maxHops) : null;
