@@ -1159,7 +1159,7 @@ describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
     expect(completed.unblockedDependents).toHaveLength(1);
     expect(completed.unblockedDependents[0]?.taskId).toBe(child.taskId);
     expect(completed.unblockedDependents[0]?.wake.sent).toBe(true);
-    expect(pinged).toEqual([{ to: "qa-tester", taskId: child.taskId }]);
+    expect(pinged).toEqual([{ to: "qa-tester", taskId: child.taskId }, { to: "main-update", taskId: parent.taskId }]);
 
     const thread = await readAgentThread(db, "thread-dag");
     const childRow = thread.tasks.find((t) => t.id === child.taskId);
@@ -1282,7 +1282,7 @@ describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
     expect(submitted.awaitingReview).toBe(true);
     expect(submitted.unblockedDependents).toHaveLength(0);
     // Auto-wakes the requester/reviewer (architect) for review, without waking downstream qa yet
-    expect(pinged).toEqual(["architect"]);
+    expect(pinged).toEqual(["architect", "main-update"]);
     pinged.length = 0;
 
     // Self-approval blocked (403)
@@ -1342,7 +1342,7 @@ describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
     expect(approved.task.reviewed_by).toBe("qa-lead");
     expect(approved.unblockedDependents).toHaveLength(1);
     expect(approved.unblockedDependents[0]?.toAddress).toBe("deployer");
-    expect(pinged).toEqual(["builder", "main-update", "architect", "deployer"]);
+    expect(pinged).toEqual(["builder", "main-update", "architect", "main-update", "deployer", "main-update"]);
   });
 });
 
@@ -1447,7 +1447,7 @@ describe("Grouped Agent Bus Field Review Fixes (Waves, Quorum & Silent Hops)", (
     const [t1, t2, t3] = wave.deliveries.map((d) => d.posted.taskId!);
     const c1 = await completeAgentTask(db, { taskId: t1!, resultSummary: "YES" }, env, mockFetch);
     expect(c1.waveCompleted).toBeNull();
-    expect(pinged).toEqual([]);
+    expect(pinged).toEqual(["main-update"]);
 
     const midStatus = await getWaveStatus(db, "wave-4-vote");
     expect(midStatus.isComplete).toBe(false);
@@ -1456,13 +1456,13 @@ describe("Grouped Agent Bus Field Review Fixes (Waves, Quorum & Silent Hops)", (
 
     const c2 = await completeAgentTask(db, { taskId: t2!, resultSummary: "YES" }, env, mockFetch);
     expect(c2.waveCompleted).toBeNull();
-    expect(pinged).toEqual([]);
+    expect(pinged).toEqual(["main-update", "main-update"]);
 
-    // Final task flips to done -> fires EXACTLY ONE wake email to coordinator 'ceo'
+    // Final task flips to done -> fires EXACTLY ONE wake email to coordinator 'ceo' (+ always-on main-update)
     const c3 = await completeAgentTask(db, { taskId: t3!, resultSummary: "YES" }, env, mockFetch);
     expect(c3.waveCompleted?.notified).toBe(true);
     expect(c3.waveCompleted?.coordinatorAddress).toBe("ceo");
-    expect(pinged).toEqual(["ceo"]);
+    expect(pinged).toEqual(["main-update", "main-update", "ceo", "main-update"]);
 
     const finalStatus = await getWaveStatus(db, "wave-4-vote");
     expect(finalStatus.isComplete).toBe(true);
@@ -1959,8 +1959,8 @@ describe("Agent Bus v2 Upgrades (6 architectural improvements)", () => {
       mockFetch,
     );
     expect(completedRev.status).toBe("pending_review");
-    expect(completedRev.notified.map((n) => n.toAddress)).toEqual(["builder", "qa-ops"]);
-    expect(woken.map((w) => w.to)).toEqual(["builder", "qa-ops"]);
+    expect(completedRev.notified.map((n) => n.toAddress)).toEqual(["builder", "qa-ops", "main-update"]);
+    expect(woken.map((w) => w.to)).toEqual(["builder", "qa-ops", "main-update"]);
 
     // Universal wakeAgentRoles wakes any arbitrary roles on demand without creating tasks
     woken.length = 0;
@@ -2464,7 +2464,7 @@ describe("hybrid doorbell dynamic conversation_id", () => {
     );
     expect(c1.status).toBe("pending_review");
     expect(c2.status).toBe("pending_review");
-    expect(webhookCalls).toBe(1);
+    expect(webhookCalls).toBe(3);
     expect(c2.notified[0]!.wake.reason).toBe("wake_cooldown_deferred");
 
     // Mark both deferred to verify coalescing clears ALL pending_review rows for inkdrop-lead
@@ -2473,7 +2473,7 @@ describe("hybrid doorbell dynamic conversation_id", () => {
 
     const afterCooldownMs = Date.now() + 185_000;
     const res = await runAgentBusMaintenance(db, fakeEnv, mockFetch, afterCooldownMs);
-    expect(webhookCalls).toBe(2);
+    expect(webhookCalls).toBe(4);
     expect(res.deferredWakesSent).toHaveLength(1);
     expect(res.deferredWakesSent[0]!.toAddress).toBe("inkdrop-lead");
 
@@ -2616,7 +2616,7 @@ describe("hybrid doorbell dynamic conversation_id", () => {
 });
 
 describe("worker-side milestone escalations & stalled-wake alerts", () => {
-  it("auto-pings main-update on needs_human, high-signal completion, request_changes, and PR review approval without double-pinging", async () => {
+  it("always auto-pings main-update on completions and reviews unless wake:false, without double-pinging or looping", async () => {
     const db = createMockBusDb();
     const sent: Array<{ to: string; from: string; taskId: string | null }> = [];
     const mockFetch: typeof fetch = async (_input, init) => {
@@ -2636,7 +2636,7 @@ describe("worker-side milestone escalations & stalled-wake alerts", () => {
       BUS_WAKE_WEBHOOK_URL: "https://script.example.com/exec",
     } as unknown as Env;
 
-    // A) Routine done without verdict/prNumber does NOT auto-ping main-update
+    // A) Always-on default: routine done DOES auto-ping main-update unless wake: false
     const routine = await postAgentMessage(db, {
       fromAddress: "lead",
       toAddress: "builder",
@@ -2649,6 +2649,22 @@ describe("worker-side milestone escalations & stalled-wake alerts", () => {
     await completeAgentTask(
       db,
       { taskId: routine.taskId!, resultSummary: "Cleaned helper", status: "done" },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
+
+    // Anti-loop: main-update sending/receiving never self-pings twice
+    sent.length = 0;
+    await postAgentMessage(
+      db,
+      {
+        fromAddress: "main-update",
+        toAddress: "builder",
+        threadId: "t-antiloop",
+        body: "Checking status",
+        createTask: true,
+      },
       fakeEnv,
       mockFetch,
     );
@@ -2940,7 +2956,7 @@ describe("orchestrator escalation auto-pings to main-update", () => {
         taskId: rev.taskId!,
         reviewerAddress: "lead",
         verdict: "abstain",
-        notes: "Cannot verify due to missing_connector in this chat.",
+        notes: "Abstaining — outside my domain.",
       },
       fakeEnv,
       mockFetch,
