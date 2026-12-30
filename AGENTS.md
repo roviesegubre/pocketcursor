@@ -9,6 +9,7 @@
 - **Security:** Keep fast/cheap scouts (`swarm_scout`) strictly read-only; never delegate secrets, credentials, or untrusted write/shell actions.
 - **No silent handoffs:** Any task handoff, blocker, contract mismatch, or review reply on an active Agent Bus thread must wake the recipient (`wake: true` / `agent_wake`); reserve `wake: false` strictly for passive hold/sync checkpoints.
 - **Merge closes the loop:** Whoever squash-merges a PR closes both the review task and the parent requester task (no orphaned `pending_review` tickets) and sends one wrap-up ping to `main-update` with the merged SHA and wave status.
+- **Hub-and-spoke orchestration:** Immediately ping `main-update` (`wake: true`, or include `[blocked]` / `needs_orchestrator` / `missing_connector`) anytime you are blocked, missing a tool/connector, need another role nudged/unblocked, or need cross-team coordination—not just on final milestones.
 
 ## Smallest Complete Change (Ponytail Rules)
 - Read callers, tests, and config before editing so changes match existing conventions.
