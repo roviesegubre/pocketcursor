@@ -130,6 +130,7 @@ describe("nightly & on-demand sweep", () => {
         checkedAt: "2026-12-28T08:00:00.000Z",
         expiredLeasesRequeued: ["task-stale-1"],
         deferredWakesSent: [],
+        stalledWakesAlerted: [],
       },
       repos: ["invalid-no-slash"],
     });

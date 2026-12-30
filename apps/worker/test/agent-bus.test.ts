@@ -28,6 +28,7 @@ import {
   registerAgent,
   reviewAgentTask,
   runAgentBusMaintenance,
+  STALLED_WAKE_THRESHOLD_SEC,
   updateAgentGroup,
   wakeAgentRoles,
   type AgentDirectoryEntry,
@@ -650,6 +651,20 @@ export function createMockBusDb(): D1Database {
             (t) => t.status === "pending" && t.wake_deferred === 1,
           );
           return { results: results as T[] };
+        }
+        if (normalized.includes("FROM agent_tasks WHERE status = 'pending' AND wake_deferred = 0")) {
+          const results = [...tasks.values()].filter(
+            (t) => t.status === "pending" && (t.wake_deferred ?? 0) === 0 && t.to_address !== "main-update",
+          );
+          return { results: results as T[] };
+        }
+        if (normalized.includes("SELECT address, wake_mode FROM agent_directory")) {
+          return {
+            results: [...directory.values()].map((a) => ({
+              address: a.address,
+              wake_mode: a.wake_mode,
+            })) as T[],
+          };
         }
         if (normalized.includes("FROM agent_tasks WHERE status = 'pending_review' AND wake_deferred = 1")) {
           const results = [...tasks.values()].filter(
@@ -1305,7 +1320,7 @@ describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
     expect(changes.task.status).toBe("pending");
     expect(changes.task.claimed_by).toBeNull();
     expect(changes.wake?.sent).toBe(true);
-    expect(pinged).toEqual(["builder"]);
+    expect(pinged).toEqual(["builder", "main-update"]);
 
     // Builder re-submits -> pending_review again
     await claimAgentTask(db, { claimedBy: "builder", taskId: buildTaskId });
@@ -1327,7 +1342,7 @@ describe("Grouped Agent Bus P0 + P1 Corporate-Org Upgrades", () => {
     expect(approved.task.reviewed_by).toBe("qa-lead");
     expect(approved.unblockedDependents).toHaveLength(1);
     expect(approved.unblockedDependents[0]?.toAddress).toBe("deployer");
-    expect(pinged).toEqual(["builder", "architect", "deployer"]);
+    expect(pinged).toEqual(["builder", "main-update", "architect", "deployer"]);
   });
 });
 
@@ -2597,5 +2612,231 @@ describe("hybrid doorbell dynamic conversation_id", () => {
     expect(blockedHop.sent).toBe(false);
     expect(blockedHop.reason).toBe("hop_limit_reached");
     expect(webhookCalls).toBe(2);
+  });
+});
+
+describe("worker-side milestone escalations & stalled-wake alerts", () => {
+  it("auto-pings main-update on needs_human, high-signal completion, request_changes, and PR review approval without double-pinging", async () => {
+    const db = createMockBusDb();
+    const sent: Array<{ to: string; from: string; taskId: string | null }> = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const payload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        to: string;
+        from: string;
+        taskId: string | null;
+      };
+      sent.push(payload);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const fakeEnv = {
+      COCKPIT_DB: db,
+      BUS_WAKE_WEBHOOK_URL: "https://script.example.com/exec",
+    } as unknown as Env;
+
+    // A) Routine done without verdict/prNumber does NOT auto-ping main-update
+    const routine = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "builder",
+      body: "Routine helper cleanup",
+      threadId: "t-routine",
+      createTask: true,
+    });
+    await claimAgentTask(db, { claimedBy: "builder", taskId: routine.taskId! });
+    sent.length = 0;
+    await completeAgentTask(
+      db,
+      { taskId: routine.taskId!, resultSummary: "Cleaned helper", status: "done" },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(0);
+
+    // B) High-signal done (resultJson.prNumber + verdict) DOES auto-ping main-update
+    const hs = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "builder",
+      body: "Ship PR #25",
+      threadId: "t-hs",
+      createTask: true,
+    });
+    await claimAgentTask(db, { claimedBy: "builder", taskId: hs.taskId! });
+    sent.length = 0;
+    await completeAgentTask(
+      db,
+      {
+        taskId: hs.taskId!,
+        resultSummary: "Opened PR #25",
+        resultJson: { prNumber: 25, verdict: "approve" },
+        status: "done",
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
+
+    // C) needs_human auto-pings main-update; wake:false stays silent
+    const esc = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "builder",
+      body: "Blocked item",
+      threadId: "t-esc",
+      createTask: true,
+    });
+    await claimAgentTask(db, { claimedBy: "builder", taskId: esc.taskId! });
+    sent.length = 0;
+    await completeAgentTask(
+      db,
+      { taskId: esc.taskId!, resultSummary: "Need credentials", status: "needs_human", wake: false },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent).toHaveLength(0);
+    await completeAgentTask(
+      db,
+      { taskId: esc.taskId!, resultSummary: "Need credentials", status: "needs_human" },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
+
+    // D) reviewAgentTask request_changes & high-signal approve auto-ping main-update once
+    const revTask = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "builder",
+      body: "Audit PR #25",
+      threadId: "t-rev",
+      createTask: true,
+      requiresReview: true,
+    });
+    await claimAgentTask(db, { claimedBy: "builder", taskId: revTask.taskId! });
+    await completeAgentTask(
+      db,
+      {
+        taskId: revTask.taskId!,
+        resultSummary: "Ready for QA",
+        resultJson: { prNumber: 25 },
+        wake: false,
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    sent.length = 0;
+    await reviewAgentTask(
+      db,
+      {
+        taskId: revTask.taskId!,
+        reviewerAddress: "lead",
+        verdict: "request_changes",
+        notes: "Fix edge case",
+        notifyAddresses: ["main-update"],
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    // Deduped to exactly 1 main-update ping even though notifyAddresses also included main-update
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
+
+    await claimAgentTask(db, { claimedBy: "builder", taskId: revTask.taskId! });
+    await completeAgentTask(
+      db,
+      {
+        taskId: revTask.taskId!,
+        resultSummary: "Fixed edge case",
+        resultJson: { prNumber: 25, verdict: "approve" },
+        wake: false,
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    sent.length = 0;
+    await reviewAgentTask(
+      db,
+      {
+        taskId: revTask.taskId!,
+        reviewerAddress: "lead",
+        verdict: "approve",
+        notes: "Looks good",
+      },
+      fakeEnv,
+      mockFetch,
+    );
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
+  });
+
+  it("alerts main-update strictly once for stalled email/poll pending tasks past threshold and ignores manual/fresh/deferred tasks", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, {
+      address: "email-worker",
+      description: "Email woken role",
+      wakeMode: "email",
+    });
+    await registerAgent(db, {
+      address: "manual-worker",
+      description: "Manual role",
+      wakeMode: "manual",
+    });
+
+    const emailTask = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "email-worker",
+      body: "Dropped wake task",
+      threadId: "t-stalled",
+      createTask: true,
+    });
+    const manualTask = await postAgentMessage(db, {
+      fromAddress: "lead",
+      toAddress: "manual-worker",
+      body: "Manual task",
+      threadId: "t-manual",
+      createTask: true,
+    });
+    expect(emailTask.taskId).toBeTruthy();
+    expect(manualTask.taskId).toBeTruthy();
+
+    const kvStore = new Map<string, string>();
+    const sent: Array<{ to: string; taskId: string | null }> = [];
+    const mockFetch: typeof fetch = async (_input, init) => {
+      const payload = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as {
+        to: string;
+        taskId: string | null;
+      };
+      sent.push(payload);
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+    const fakeEnv = {
+      COCKPIT_DB: db,
+      BUS_WAKE_WEBHOOK_URL: "https://script.example.com/exec",
+      OAUTH_KV: {
+        async get(k: string) {
+          return kvStore.get(k) ?? null;
+        },
+        async put(k: string, v: string) {
+          kvStore.set(k, v);
+        },
+      },
+    } as unknown as Env;
+
+    const baseNowMs = Date.parse("2026-12-23T00:00:00Z");
+    // Fresh task (< threshold): zero alerts
+    const freshRes = await runAgentBusMaintenance(db, fakeEnv, mockFetch, baseNowMs + 60_000);
+    expect(freshRes.stalledWakesAlerted).toHaveLength(0);
+
+    // Past threshold (>= 25 min): alerts once for email-worker only (skips manual-worker)
+    const lateNowMs = baseNowMs + (STALLED_WAKE_THRESHOLD_SEC + 60) * 1000;
+    const firstAlert = await runAgentBusMaintenance(db, fakeEnv, mockFetch, lateNowMs);
+    expect(firstAlert.stalledWakesAlerted).toHaveLength(1);
+    expect(firstAlert.stalledWakesAlerted[0]?.taskId).toBe(emailTask.taskId);
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
+
+    // Second tick: strictly deduped via KV — zero duplicate alerts
+    const secondAlert = await runAgentBusMaintenance(db, fakeEnv, mockFetch, lateNowMs + 300_000);
+    expect(secondAlert.stalledWakesAlerted).toHaveLength(0);
+    expect(sent.filter((x) => x.to === "main-update")).toHaveLength(1);
   });
 });

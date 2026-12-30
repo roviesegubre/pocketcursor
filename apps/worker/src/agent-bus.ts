@@ -20,6 +20,8 @@ export const HOP_WARNING_RATIO = 0.8;
 export const DEFAULT_WAKE_COOLDOWN_SEC = 900;
 export const DEFAULT_LEASE_TTL_SEC = 1800;
 export const WRAPUP_EXEMPT_ADDRESSES = new Set(["main-update"]);
+export const STALLED_WAKE_THRESHOLD_SEC = 1500;
+const STALLED_WAKE_KV_TTL_SEC = 7 * 24 * 60 * 60;
 
 export type ReviewVerdict = "approve" | "request_changes" | "block" | "abstain";
 export type ReviewDiscoveryTag = "none" | "in_scope_p2" | "needs_john_review";
@@ -1190,6 +1192,51 @@ export async function wakeAgentRoles(
   return { threadId, taskId, reason, results };
 }
 
+function isHighSignalTaskResult(raw: string | null | undefined): boolean {
+  const parsed = parseJsonSafe<Record<string, unknown>>(raw);
+  if (!parsed) return false;
+  const verdict = parsed.verdict;
+  if (typeof verdict === "string" && verdict.trim().length > 0) return true;
+  const prNumber = parsed.prNumber;
+  if (typeof prNumber === "number" && Number.isFinite(prNumber) && prNumber > 0) return true;
+  if (typeof prNumber === "string" && prNumber.trim().length > 0) return true;
+  return false;
+}
+
+async function maybeNotifyMainUpdate(
+  db: D1Database,
+  env: Env,
+  task: AgentTaskRow,
+  fromAddress: string,
+  reason: string,
+  notified: NotificationWakeResult[],
+  fetchImpl: typeof fetch,
+): Promise<void> {
+  if (fromAddress === "main-update" || task.to_address === "main-update") return;
+  if (notified.some((n) => n.toAddress === "main-update")) return;
+  const wake = await maybeSendBusWakePing(
+    env,
+    {
+      threadId: task.thread_id,
+      taskId: task.id,
+      fromAddress,
+      toAddress: "main-update",
+      hopCount: task.hop_count,
+      maxHops: task.max_hops,
+      hopLimitReached: false,
+      hopWarning: null,
+      isWake: true,
+      waveId: task.wave_id ?? null,
+      shouldWake: true,
+      triggerTag: buildTriggerTag("main-update"),
+      taskStatus: task.status,
+    },
+    fetchImpl,
+    { db },
+  );
+  notified.push({ toAddress: "main-update", reason, wake });
+}
+
 export async function completeAgentTask(
   db: D1Database,
   input: {
@@ -1327,6 +1374,21 @@ export async function completeAgentTask(
         { db },
       );
       notified.push({ toAddress, reason, wake });
+    }
+
+    if (
+      effectiveStatus === "needs_human" ||
+      (effectiveStatus === "done" && !awaitingReview && isHighSignalTaskResult(row.result_json))
+    ) {
+      await maybeNotifyMainUpdate(
+        db,
+        env,
+        row,
+        row.to_address,
+        effectiveStatus === "needs_human" ? "needs_human_escalation" : "high_signal_completion",
+        notified,
+        fetchImpl,
+      );
     }
   }
 
@@ -1547,6 +1609,17 @@ export async function reviewAgentTask(
         notified.push(...extra.results);
       }
     }
+    if ((input.wake ?? true) && env && isHighSignalTaskResult(updated.result_json)) {
+      await maybeNotifyMainUpdate(
+        db,
+        env,
+        updated,
+        reviewerAddress,
+        "high_signal_review_approved",
+        notified,
+        fetchImpl,
+      );
+    }
     return {
       task: updated,
       decision,
@@ -1618,6 +1691,17 @@ export async function reviewAgentTask(
           fetchImpl,
         );
         notified.push(...woke.results);
+      }
+      if (verdict === "block") {
+        await maybeNotifyMainUpdate(
+          db,
+          env,
+          updated,
+          reviewerAddress,
+          "review_block_escalation",
+          notified,
+          fetchImpl,
+        );
       }
     }
 
@@ -1716,6 +1800,17 @@ export async function reviewAgentTask(
       );
       notified.push(...extra.results);
     }
+  }
+  if ((input.wake ?? true) && env) {
+    await maybeNotifyMainUpdate(
+      db,
+      env,
+      updated,
+      reviewerAddress,
+      "review_request_changes_escalation",
+      notified,
+      fetchImpl,
+    );
   }
 
   const rcHint = await buildDirectWakeHint(db, updated.to_address, updated.thread_id, updated.id);
@@ -3063,6 +3158,11 @@ export interface AgentBusMaintenanceResult {
     toAddress: string;
     wake: WakePingResult;
   }>;
+  stalledWakesAlerted: Array<{
+    taskId: string;
+    toAddress: string;
+    wake: WakePingResult;
+  }>;
 }
 
 export async function runAgentBusMaintenance(
@@ -3074,6 +3174,7 @@ export async function runAgentBusMaintenance(
   const checkedAt = new Date(nowMs).toISOString();
   const expiredLeasesRequeued: string[] = [];
   const deferredWakesSent: AgentBusMaintenanceResult["deferredWakesSent"] = [];
+  const stalledWakesAlerted: AgentBusMaintenanceResult["stalledWakesAlerted"] = [];
 
   // 1. Re-queue expired in_progress task leases.
   try {
@@ -3216,10 +3317,72 @@ export async function runAgentBusMaintenance(
     // Ignore before migration 0007.
   }
 
+  // 3. Alert main-update once per woken pending task left unclaimed past STALLED_WAKE_THRESHOLD_SEC.
+  // shortcut: uses OAUTH_KV for 7-day once-per-task dedupe instead of a D1 column; add a column if KV is ever disabled.
+  if (env.OAUTH_KV) {
+    try {
+      const pendingRes = await db
+        .prepare(
+          "SELECT * FROM agent_tasks WHERE status = 'pending' AND wake_deferred = 0 AND to_address != 'main-update' ORDER BY created_at ASC",
+        )
+        .all<AgentTaskRow>();
+
+      const dirRes = await db
+        .prepare("SELECT address, wake_mode FROM agent_directory")
+        .all<{ address: string; wake_mode: WakeMode }>();
+      const wakeableRoles = new Set(
+        dirRes.results
+          .filter((r) => r.wake_mode === "email" || r.wake_mode === "poll")
+          .map((r) => r.address),
+      );
+
+      for (const task of pendingRes.results) {
+        if (!wakeableRoles.has(task.to_address)) continue;
+        const updatedMs = parseSqliteTimestampMs(task.updated_at ?? task.created_at);
+        if (updatedMs === null || nowMs - updatedMs < STALLED_WAKE_THRESHOLD_SEC * 1000) {
+          continue;
+        }
+        const dedupeKey = `stalled-wake-alert:${task.id}`;
+        const alreadyAlerted = await env.OAUTH_KV.get(dedupeKey);
+        if (alreadyAlerted) continue;
+
+        const wake = await maybeSendBusWakePing(
+          env,
+          {
+            threadId: task.thread_id,
+            taskId: task.id,
+            fromAddress: task.to_address,
+            toAddress: "main-update",
+            hopCount: task.hop_count,
+            maxHops: task.max_hops,
+            hopLimitReached: false,
+            hopWarning: null,
+            isWake: true,
+            waveId: task.wave_id ?? null,
+            shouldWake: true,
+            triggerTag: buildTriggerTag("main-update"),
+            taskStatus: "pending",
+          },
+          fetchImpl,
+          { db, nowMs },
+        );
+        if (wake.sent) {
+          await env.OAUTH_KV.put(dedupeKey, checkedAt, {
+            expirationTtl: STALLED_WAKE_KV_TTL_SEC,
+          });
+          stalledWakesAlerted.push({ taskId: task.id, toAddress: task.to_address, wake });
+        }
+      }
+    } catch {
+      // Ignore schema/KV read failures so maintenance never fails closed.
+    }
+  }
+
   return {
     checkedAt,
     expiredLeasesRequeued,
     deferredWakesSent,
+    stalledWakesAlerted,
   };
 }
 
