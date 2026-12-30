@@ -33,6 +33,8 @@ Reusable collaboration template for **InkDrop**, **ShortForm**, and all future a
 - **Silent closes:** For `"got it"` acknowledgments or informational notes, call `agent_post_message(createTask: false, wake: false)` so you consume zero wake hops and trigger zero email pings.
 - **Final-outcomes-only `main-update` pings:** Only ping `main-update` on final outcomes (**merged, blocked, or `needs_john_review`**), never on "PR opened" or routine progress. `main-update` is exempt from PocketCursor's wake cooldown (relying on Gmail's native burst coalescing) so rapid back-to-back merge summaries are never silently dropped.
 - **Native wake default:** In automated wake sessions, rely on native Agent Bus wakes (`wake: true`, `notifyAddresses`, `agent_wake`). Use direct chat pings only in interactive sessions where the tool is declared.
+- **No silent handoffs:** Any task handoff, blocker, contract mismatch, or review reply on an active Agent Bus thread must wake the recipient (`wake: true` / `agent_wake`); reserve `wake: false` strictly for passive hold/sync checkpoints.
+- **Merge closes the loop:** Whoever squash-merges a PR closes both the review task and the parent requester task (no orphaned `pending_review` tickets) and sends one wrap-up ping to `main-update` with the merged SHA and wave status.
 
 ## 5. Role & Domain Ownership Template
 
