@@ -1,4 +1,4 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 
@@ -53,5 +53,19 @@ describe("repo invariants", () => {
       unexpected,
       `Unexpected root markdown file(s): ${unexpected.join(", ")}. Remove unsolicited NOTES/SUMMARY/REPORT docs or explicitly allowlist them.`,
     ).toEqual([]);
+  });
+
+  it("enforces requirePassingChecks: true without exposing an override in merge_pr", () => {
+    const mcpSrc = readFileSync(join(REPO_ROOT, "apps/worker/src/mcp.ts"), "utf8");
+    const mergeStart = mcpSrc.indexOf('"merge_pr"');
+    expect(mergeStart).toBeGreaterThan(-1);
+    const mergeEnd = mcpSrc.indexOf("server.tool(", mergeStart);
+    const mergeBlock = mcpSrc.slice(mergeStart, mergeEnd > -1 ? mergeEnd : mcpSrc.length);
+    expect(mergeBlock).toContain("requirePassingChecks: true");
+    expect(mergeBlock).not.toMatch(/requirePassingChecks\s*:\s*z\./);
+  });
+
+  it("keeps the gas-bus-doorbell script solely in roviesegubre/gas-bridge", () => {
+    expect(existsSync(join(REPO_ROOT, "scripts/gas-bus-doorbell/Code.gs"))).toBe(false);
   });
 });
