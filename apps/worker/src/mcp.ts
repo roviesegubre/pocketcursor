@@ -345,9 +345,8 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
       mergeMethod: z.enum(["squash", "merge", "rebase"]).default("squash"),
       deleteBranch: z.boolean().default(true),
       commitTitle: z.string().min(1).optional(),
-      requirePassingChecks: z.boolean().default(true),
     },
-    async ({ owner, repo, prNumber, mergeMethod, deleteBranch, commitTitle, requirePassingChecks }) => {
+    async ({ owner, repo, prNumber, mergeMethod, deleteBranch, commitTitle }) => {
       const mode = await getAgentMode(env.OAUTH_KV);
       if (mode !== "full") {
         throw new Error(
@@ -360,7 +359,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
         mergeMethod,
         deleteBranch,
         commitTitle,
-        requirePassingChecks,
+        requirePassingChecks: true,
       });
       return toPlainTextResult(JSON.stringify(result, null, 2));
     },
