@@ -735,7 +735,7 @@ export async function postAgentMessage(
     env &&
     fromAddress !== "main-update" &&
     toAddress !== "main-update" &&
-    (shouldWake || isOrchestratorEscalationText(rawBody))
+    isOrchestratorEscalationText(rawBody)
   ) {
     await maybeSendBusWakePing(
       env,
@@ -1881,6 +1881,7 @@ export interface ReadThreadResult {
   compact?: boolean;
   truncated?: boolean;
   totalMessages?: number;
+  omittedDoneTasks?: number;
   nextCursor?: number | null;
   wavePrompts?: Record<string, string>;
   pinnedArtifacts?: AgentGroupArtifactRow[];
@@ -1906,11 +1907,16 @@ function applyThreadSizeBudget(result: ReadThreadResult, maxChars: number): Read
       ? { ...m, body: `${m.body.slice(0, 2000)}...[truncated]` }
       : m,
   );
-  const cappedTasks = result.tasks.map((t) =>
-    t.payload.length > 2000
-      ? { ...t, payload: `${t.payload.slice(0, 2000)}...[truncated]` }
-      : t,
-  );
+  const cappedTasks = result.tasks.map((t) => ({
+    ...t,
+    ...(t.payload.length > 2000 ? { payload: `${t.payload.slice(0, 2000)}...[truncated]` } : {}),
+    ...(t.result_summary && t.result_summary.length > 2000
+      ? { result_summary: `${t.result_summary.slice(0, 2000)}...[truncated]` }
+      : {}),
+    ...(t.result_json && t.result_json.length > 2000
+      ? { result_json: `${t.result_json.slice(0, 2000)}...[truncated]` }
+      : {}),
+  }));
   return {
     ...result,
     truncated: truncated || JSON.stringify({ ...result, messages: cappedMessages, tasks: cappedTasks }).length < serialized.length,
@@ -2024,14 +2030,27 @@ export async function readAgentThread(
     }
   }
 
-  const compactTasks = tasksRes.results.map((t) => {
-    if (t.wave_id && wavePrompts[t.wave_id] && t.payload.length > 240) {
-      return {
-        ...t,
-        payload: `[See wavePrompts['${t.wave_id}']]`,
-      };
-    }
-    return t;
+  const activeTasks = tasksRes.results.filter((t) => t.status !== "done");
+  const doneTasks = tasksRes.results.filter((t) => t.status === "done");
+  const MAX_COMPACT_DONE_TASKS = 5;
+  const keptDoneTasks = cleanWave ? doneTasks : doneTasks.slice(-MAX_COMPACT_DONE_TASKS);
+  const omittedDoneTasks = doneTasks.length - keptDoneTasks.length;
+  const compactSourceTasks = [...activeTasks, ...keptDoneTasks];
+
+  const compactTasks = compactSourceTasks.map((t) => {
+    const dedupedPayload =
+      t.wave_id && wavePrompts[t.wave_id] && t.payload.length > 240
+        ? `[See wavePrompts['${t.wave_id}']]`
+        : t.payload;
+    const compactResultJson =
+      t.result_json && t.result_json.length > 400
+        ? "[omitted in compact — use agent_get_review_packet]"
+        : t.result_json;
+    return {
+      ...t,
+      payload: dedupedPayload,
+      ...(t.result_json !== undefined ? { result_json: compactResultJson } : {}),
+    };
   });
 
   const compactMessages = slicedMessages.map((m) => {
@@ -2043,6 +2062,17 @@ export async function readAgentThread(
     }
     return m;
   });
+
+  const referencedWaves = new Set<string>();
+  if (cleanWave) referencedWaves.add(cleanWave);
+  for (const t of compactTasks) if (t.wave_id) referencedWaves.add(t.wave_id);
+  for (const m of compactMessages) if (m.wave_id) referencedWaves.add(m.wave_id);
+  const filteredWavePrompts: Record<string, string> = {};
+  for (const [wid, body] of Object.entries(wavePrompts)) {
+    if (referencedWaves.has(wid)) {
+      filteredWavePrompts[wid] = body;
+    }
+  }
 
   let pinnedArtifacts: AgentGroupArtifactRow[] | undefined;
   if (trimmed.startsWith("group-")) {
@@ -2061,8 +2091,9 @@ export async function readAgentThread(
       waveId: cleanWave,
       compact: true,
       totalMessages,
+      ...(omittedDoneTasks > 0 ? { omittedDoneTasks } : {}),
       nextCursor,
-      wavePrompts,
+      wavePrompts: filteredWavePrompts,
       ...(pinnedArtifacts ? { pinnedArtifacts } : {}),
       tasks: compactTasks,
       messages: compactMessages,
@@ -2106,7 +2137,11 @@ export async function maybeSendBusWakePing(
   }
   const db = options?.db ?? env.COCKPIT_DB;
   const isWrapupExempt = WRAPUP_EXEMPT_ADDRESSES.has(normalizeAddress(posted.toAddress));
-  const bypassCooldown = Boolean(options?.force || options?.priority === "urgent" || isWrapupExempt);
+  const bypassCooldown = Boolean(
+    options?.force ||
+      options?.priority === "urgent" ||
+      (isWrapupExempt && posted.taskStatus === "needs_human"),
+  );
   if (db && !bypassCooldown) {
     try {
       const cooldown = await getAgentWakeCooldown(db, posted.toAddress, options?.nowMs);

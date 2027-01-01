@@ -493,7 +493,7 @@ export function createPocketCursorMcpServer(env: Env, props?: AuthProps): McpSer
     async ({ threadId, waveId, compact, limit, cursor, maxChars }) => {
       const db = requireBusDb(env);
       const thread = await readAgentThread(db, threadId, waveId, { compact, limit, cursor, maxChars });
-      return toPlainTextResult(JSON.stringify(thread, null, 2));
+      return toPlainTextResult(appendLargeOutputNudge(JSON.stringify(thread, null, 2), "agent_read_thread"));
     },
   );
 

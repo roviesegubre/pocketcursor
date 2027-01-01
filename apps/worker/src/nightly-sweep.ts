@@ -262,9 +262,15 @@ export async function runNightlySweep(
     openPrs.length > 0 ||
     repoErrors.length > 0;
 
+  const needsScout =
+    (maintenance?.expiredLeasesRequeued.length ?? 0) > 0 ||
+    staleTasks.length > 0 ||
+    repoErrors.length > 0 ||
+    openPrs.some((pr) => pr.checks.toLowerCase().includes("fail"));
+
   let summary = formatPlainSummary({ maintenance, staleTasks, openPrs, repoErrors });
 
-  if (needsAttention && env.AI) {
+  if (needsScout && env.AI) {
     try {
       const scoutRes = await runWorkersAiScout(env, {
         prompt:

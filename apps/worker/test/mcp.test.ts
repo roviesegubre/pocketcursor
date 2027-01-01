@@ -53,4 +53,11 @@ describe("large-output delegation nudges", () => {
     expect(out).toContain("pass 'path'");
     expect(out).toContain("swarm_scout");
   });
+
+  it("appends compact-tool nudge when agent_read_thread is truncated or large", () => {
+    const big = JSON.stringify({ truncated: true, tasks: [] });
+    const out = appendLargeOutputNudge(big, "agent_read_thread");
+    expect(out).toContain("agent_wave_status");
+    expect(out).toContain("agent_get_review_packet");
+  });
 });
