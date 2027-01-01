@@ -217,11 +217,11 @@ export async function evaluateWorkersAiHopGate(input: {
   try {
     const res = await input.db
       .prepare(
-        "SELECT from_address, to_address, body, hop_count FROM agent_messages WHERE thread_id = ? ORDER BY id ASC",
+        "SELECT from_address, to_address, body, hop_count FROM agent_messages WHERE thread_id = ? ORDER BY id DESC LIMIT 20",
       )
       .bind(input.threadId)
       .all<HopGateMessageSample>();
-    priorMessages = res.results;
+    priorMessages = [...res.results].reverse();
   } catch {
     priorMessages = [];
   }

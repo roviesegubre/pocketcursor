@@ -1662,6 +1662,46 @@ describe("Agent Bus v2 Upgrades (6 architectural improvements)", () => {
     expect(page2.nextCursor).toBeNull();
   });
 
+  it("1b. bounds done tasks, large result_json, and unreferenced wavePrompts in compact mode", async () => {
+    const db = createMockBusDb();
+    await registerAgent(db, { address: "lead", description: "Lead", wakeMode: "manual" });
+    await registerAgent(db, { address: "dev", description: "Dev", wakeMode: "manual" });
+    const group = await createAgentGroup(db, {
+      id: "compact-bound",
+      name: "Compact Bound",
+      goal: "Verify compact caps",
+      coordinatorAddress: "lead",
+      members: [
+        { address: "lead", roleInGroup: "lead" },
+        { address: "dev", roleInGroup: "member" },
+      ],
+    });
+
+    for (let i = 1; i <= 8; i += 1) {
+      const p = await postAgentMessage(db, {
+        fromAddress: "lead",
+        toAddress: "dev",
+        threadId: group.thread_id,
+        waveId: i <= 2 ? "wave-old" : "wave-new",
+        title: `Task ${i}`,
+        body: `Do work ${i}`,
+        wake: false,
+      });
+      await claimAgentTask(db, { claimedBy: "dev", taskId: p.taskId! });
+      await completeAgentTask(db, {
+        taskId: p.taskId!,
+        resultSummary: `Summary ${i}`,
+        resultJson: { big: "z".repeat(600) },
+      });
+    }
+
+    const res = await readAgentThread(db, group.thread_id, undefined, { compact: true, limit: 2 });
+    expect(res.omittedDoneTasks).toBe(3);
+    expect(res.tasks).toHaveLength(5);
+    expect(res.tasks.every((t) => t.result_json?.includes("omitted in compact"))).toBe(true);
+    expect(res.wavePrompts?.["wave-old"]).toBeUndefined();
+  });
+
   it("2. re-queues expired in_progress task leases and auto-sends deferred wakes once cooldown clears", async () => {
     const db = createMockBusDb();
     await registerAgent(db, { address: "worker-1", description: "Worker 1", wakeMode: "email" });
@@ -2323,7 +2363,7 @@ describe("hybrid doorbell dynamic conversation_id", () => {
     expect(wokeTargets).toContain("main-update");
   });
 
-  it("bypasses wake cooldown for main-update while keeping cooldown on peer roles", async () => {
+  it("coalesces routine main-update wakes on cooldown while bypassing cooldown for needs_human and urgent", async () => {
     const db = createMockBusDb();
     await registerAgent(db, {
       address: "main-update",
@@ -2349,7 +2389,11 @@ describe("hybrid doorbell dynamic conversation_id", () => {
     } as unknown as Env;
 
     const nowMs = Date.parse("2026-12-28T03:00:00.000Z");
-    const makePosted = (toAddress: string, taskId: string | null) => ({
+    const makePosted = (
+      toAddress: string,
+      taskId: string | null,
+      taskStatus: "pending" | "needs_human" | null = taskId ? "pending" : null,
+    ) => ({
       threadId: "thread-cooldown-bypass",
       taskId,
       fromAddress: "inkdrop-qa-ops",
@@ -2362,15 +2406,25 @@ describe("hybrid doorbell dynamic conversation_id", () => {
       waveId: null,
       shouldWake: true,
       triggerTag: `[PC-BUS] to:${toAddress}`,
-      taskStatus: taskId ? ("pending" as const) : null,
+      taskStatus,
     });
 
-    // Back-to-back task-less pings to main-update both send without dropping
+    // Back-to-back routine pings to main-update coalesce via 180s cooldown
     const firstMain = await maybeSendBusWakePing(fakeEnv, makePosted("main-update", null), mockFetch, { db, nowMs });
     const secondMain = await maybeSendBusWakePing(fakeEnv, makePosted("main-update", null), mockFetch, { db, nowMs: nowMs + 30_000 });
     expect(firstMain.sent).toBe(true);
-    expect(secondMain.sent).toBe(true);
-    expect(secondMain.wakeDeferred).toBeUndefined();
+    expect(secondMain.sent).toBe(false);
+    expect(secondMain.reason).toBe("wake_cooldown_deferred");
+    expect(secondMain.wakeDeferred).toBe(true);
+
+    // needs_human escalation to main-update still bypasses cooldown immediately
+    const urgentMain = await maybeSendBusWakePing(
+      fakeEnv,
+      makePosted("main-update", "task-esc-1", "needs_human"),
+      mockFetch,
+      { db, nowMs: nowMs + 40_000 },
+    );
+    expect(urgentMain.sent).toBe(true);
 
     // Regular peer roles still enforce their 180s cooldown
     const firstPeer = await maybeSendBusWakePing(fakeEnv, makePosted("inkdrop-builder", "task-peer-1"), mockFetch, { db, nowMs });
