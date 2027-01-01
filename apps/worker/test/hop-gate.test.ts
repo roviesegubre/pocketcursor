@@ -5,6 +5,7 @@ import {
   HOP_GATE_MAX_EXTENSIONS,
   HOP_GATE_MODEL,
   buildLastHalfSlice,
+  hasExactRepeatPingPong,
   parseHopGateVerdict,
 } from "../src/hop-gate";
 import { createMockBusDb } from "./agent-bus.test";
@@ -342,5 +343,98 @@ describe("Workers AI 75-100% hop-gate reviewer", () => {
     expect(capturedSystem).toContain("Extend on new PRs, commits, waves, or actionable review handoffs");
     expect(capturedPrompt).toContain('Choose "extend" whenever the latest message hands off concrete new work');
     expect(capturedPrompt).toContain('Choose "halt_loop" ONLY for genuine repetition');
+  });
+
+  it("detects exact-repeat ping-pong deterministically without false positives on distinct pairs or text", () => {
+    expect(
+      hasExactRepeatPingPong(
+        [
+          { from_address: "builder", to_address: "qa", body: "Thanks!", hop_count: 1 },
+          { from_address: "qa", to_address: "builder", body: "Sounds good!", hop_count: 2 },
+        ],
+        { from_address: "builder", to_address: "qa", body: "  thanks!  ", hop_count: 3 },
+      ),
+    ).toBe(true);
+
+    expect(
+      hasExactRepeatPingPong(
+        [{ from_address: "builder", to_address: "qa", body: "ack", hop_count: 1 }],
+        { from_address: "qa", to_address: "builder", body: "ACK", hop_count: 2 },
+      ),
+    ).toBe(true);
+
+    expect(
+      hasExactRepeatPingPong(
+        [{ from_address: "builder", to_address: "qa", body: "Done", hop_count: 1 }],
+        { from_address: "builder", to_address: "other-role", body: "Done", hop_count: 2 },
+      ),
+    ).toBe(false);
+
+    expect(
+      hasExactRepeatPingPong(
+        [{ from_address: "builder", to_address: "qa", body: "PR #45 opened", hop_count: 1 }],
+        { from_address: "builder", to_address: "qa", body: "PR #46 opened", hop_count: 2 },
+      ),
+    ).toBe(false);
+  });
+
+  it("short-circuits exact-repeat ping-pong before invoking Workers AI while preserving wrap-up exemptions", async () => {
+    const db = createMockBusDb();
+    const kv = createMockKv();
+    let aiCalls = 0;
+    const env = makeEnv(kv, async () => {
+      aiCalls += 1;
+      return {
+        response: JSON.stringify({
+          verdict: "extend",
+          extendBy: 3,
+          reason: "Should not be reached.",
+        }),
+      };
+    });
+
+    await postAgentMessage(db, {
+      fromAddress: "builder",
+      toAddress: "qa",
+      threadId: "thread-repeat-short-circuit",
+      body: "Standing by for review.",
+      maxHops: 4,
+    }, env);
+    await postAgentMessage(db, {
+      fromAddress: "qa",
+      toAddress: "builder",
+      threadId: "thread-repeat-short-circuit",
+      body: "Acknowledged, standing by.",
+      maxHops: 4,
+    }, env);
+
+    // Hop 3 crosses 75% threshold with exact repeat (whitespace/case normalized) -> halts with 0 AI calls
+    const h3 = await postAgentMessage(db, {
+      fromAddress: "builder",
+      toAddress: "qa",
+      threadId: "thread-repeat-short-circuit",
+      body: "  standing by   for review. ",
+      maxHops: 4,
+    }, env);
+    expect(aiCalls).toBe(0);
+    expect(h3.hopGate?.evaluated).toBe(true);
+    expect(h3.hopGate?.verdict).toBe("halt_loop");
+    expect(h3.hopGate?.model).toBeUndefined();
+    expect(h3.maxHops).toBe(4);
+    expect(h3.hopLimitReached).toBe(true);
+    expect(h3.taskStatus).toBe("needs_human");
+    expect(h3.shouldWake).toBe(false);
+
+    // Wrap-up notification to main-update still passes through cleanly
+    const wrapup = await postAgentMessage(db, {
+      fromAddress: "builder",
+      toAddress: "main-update",
+      threadId: "thread-repeat-short-circuit",
+      body: "Halted due to exact repeat ping-pong.",
+      createTask: false,
+      wake: true,
+    }, env);
+    expect(wrapup.hopLimitReached).toBe(false);
+    expect(wrapup.shouldWake).toBe(true);
   });
 });

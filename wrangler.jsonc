@@ -39,7 +39,7 @@
     }
   ],
   "triggers": {
-    "crons": ["*/5 * * * *"]
+    "crons": ["*/30 * * * *"]
   },
   "vars": {
     "ALLOWED_GITHUB_LOGINS": "roviesegubre",
