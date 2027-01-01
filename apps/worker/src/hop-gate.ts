@@ -178,6 +178,28 @@ export function parseHopGateVerdict(rawText: string): {
   }
 }
 
+function normalizeMessageBody(body: string): string {
+  return body.replace(/\s+/g, " ").trim().toLowerCase();
+}
+
+export function hasExactRepeatPingPong(
+  priorMessages: HopGateMessageSample[],
+  latestMessage: HopGateMessageSample,
+): boolean {
+  const latestBody = normalizeMessageBody(latestMessage.body);
+  if (!latestBody) return false;
+  return priorMessages.slice(-4).some((m) => {
+    if (normalizeMessageBody(m.body) !== latestBody) return false;
+    const sameDirection =
+      m.from_address === latestMessage.from_address &&
+      m.to_address === latestMessage.to_address;
+    const reverseDirection =
+      m.from_address === latestMessage.to_address &&
+      m.to_address === latestMessage.from_address;
+    return sameDirection || reverseDirection;
+  });
+}
+
 export async function evaluateWorkersAiHopGate(input: {
   db: D1Database;
   env?: Env;
@@ -224,6 +246,24 @@ export async function evaluateWorkersAiHopGate(input: {
     priorMessages = [...res.results].reverse();
   } catch {
     priorMessages = [];
+  }
+
+  if (hasExactRepeatPingPong(priorMessages, input.latestMessage)) {
+    const reason = "Exact repeat ping-pong detected; halting loop without invoking Workers AI.";
+    const nextState: HopGateState = {
+      ...state,
+      effectiveMaxHops,
+      lastCheckedThresholdHop: thresholdHop,
+      lastVerdict: "halt_loop",
+      lastReason: reason,
+    };
+    await saveHopGateState(input.env.OAUTH_KV, input.threadId, nextState);
+    return {
+      evaluated: true,
+      verdict: "halt_loop",
+      reason,
+      ...baseDecision,
+    };
   }
 
   const sliceText = buildLastHalfSlice([...priorMessages, input.latestMessage]);
