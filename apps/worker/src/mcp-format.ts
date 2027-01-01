@@ -24,7 +24,7 @@ export function appendLargeOutputNudge(
   kind: "read_file" | "get_pr_diff" | "agent_read_thread",
 ): string {
   const isTruncatedDiff = kind === "get_pr_diff" && text.includes("...[diff truncated at ");
-  const isTruncatedThread = kind === "agent_read_thread" && text.includes('"truncated": true');
+  const isTruncatedThread = kind === "agent_read_thread" && /"truncated"\s*:\s*true/.test(text);
   if (!isTruncatedDiff && !isTruncatedThread && text.length <= LARGE_OUTPUT_NUDGE_THRESHOLD_CHARS) {
     return text;
   }
