@@ -2181,6 +2181,12 @@ export async function maybeSendBusWakePing(
     headers["X-PocketCursor-Bus-Secret"] = env.BUS_WAKE_WEBHOOK_SECRET.trim();
   }
 
+  const isUrgentWake = Boolean(
+    options?.force ||
+      options?.priority === "urgent" ||
+      posted.taskStatus === "needs_human",
+  );
+
   const res = await fetchImpl(webhookUrl, {
     method: "POST",
     headers,
@@ -2191,6 +2197,9 @@ export async function maybeSendBusWakePing(
       taskId: posted.taskId,
       hop: posted.hopCount,
       triggerTag: posted.triggerTag,
+      ...(posted.taskStatus ? { status: posted.taskStatus } : {}),
+      ...(isUrgentWake ? { urgent: true, priority: "urgent" } : {}),
+      ...(posted.taskStatus === "needs_human" ? { needsHuman: true } : {}),
       ...(env.BUS_WAKE_WEBHOOK_SECRET?.trim()
         ? { secret: env.BUS_WAKE_WEBHOOK_SECRET.trim() }
         : {}),
