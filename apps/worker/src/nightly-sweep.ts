@@ -107,7 +107,7 @@ async function queryStaleTasks(db: D1Database, nowMs: number): Promise<SweepTask
   try {
     const res = await db
       .prepare(
-        "SELECT id, thread_id, to_address, status, title, updated_at FROM agent_tasks WHERE status IN ('blocked', 'pending_review') ORDER BY updated_at ASC LIMIT 25",
+        "SELECT id, thread_id, to_address, status, title, updated_at FROM agent_tasks WHERE status IN ('blocked', 'pending_review', 'needs_human') ORDER BY updated_at ASC LIMIT 25",
       )
       .all<{
         id: string;
@@ -120,7 +120,7 @@ async function queryStaleTasks(db: D1Database, nowMs: number): Promise<SweepTask
 
     const alerts: SweepTaskAlert[] = [];
     for (const row of res.results) {
-      if (row.status === "blocked") {
+      if (row.status === "blocked" || row.status === "needs_human") {
         alerts.push({
           id: row.id,
           threadId: row.thread_id,
